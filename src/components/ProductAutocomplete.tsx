@@ -16,6 +16,30 @@ interface Props {
   onSelectProduct: (product: Product) => void;
 }
 
+function useMinSearchChars(): number {
+  const getMinChars = () => {
+    if (typeof window === 'undefined') return 2;
+    return window.matchMedia('(max-width: 639px)').matches ? 3 : 2;
+  };
+
+  const [minChars, setMinChars] = useState<number>(getMinChars);
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const mq = window.matchMedia('(max-width: 639px)');
+    const handleChange = () => setMinChars(mq.matches ? 3 : 2);
+    handleChange();
+    if (typeof mq.addEventListener === 'function') {
+      mq.addEventListener('change', handleChange);
+      return () => mq.removeEventListener('change', handleChange);
+    }
+    mq.addListener(handleChange);
+    return () => mq.removeListener(handleChange);
+  }, []);
+
+  return minChars;
+}
+
 export function ProductAutocomplete({
   value,
   products,
@@ -29,21 +53,24 @@ export function ProductAutocomplete({
   onSelectProduct,
 }: Props) {
   const inputRef = useRef<HTMLInputElement>(null);
+  const minChars = useMinSearchChars();
   const [open, setOpen] = useState(false);
   const [activeIndex, setActiveIndex] = useState(0);
   const [coords, setCoords] = useState<{ top: number; left: number; width: number } | null>(null);
 
+  const trimmedQuery = value.trim().toLowerCase();
+  const meetsMinChars = trimmedQuery.length >= minChars;
+
   const suggestions = useMemo(() => {
-    const q = value.trim().toLowerCase();
-    const list = q
-      ? products.filter(
-          (p) =>
-            p.name.toLowerCase().includes(q) ||
-            (p.categoryName || '').toLowerCase().includes(q)
-        )
-      : products;
-    return list.slice(0, 8);
-  }, [products, value]);
+    if (!meetsMinChars) return [];
+    return products
+      .filter(
+        (p) =>
+          p.name.toLowerCase().includes(trimmedQuery) ||
+          (p.categoryName || '').toLowerCase().includes(trimmedQuery)
+      )
+      .slice(0, 12);
+  }, [products, trimmedQuery, meetsMinChars]);
 
   const updatePosition = () => {
     const el = inputRef.current;
@@ -60,6 +87,10 @@ export function ProductAutocomplete({
   };
 
   useEffect(() => {
+    if (!meetsMinChars && open) {
+      setOpen(false);
+      return;
+    }
     if (!open) return;
     updatePosition();
     const onScrollOrResize = () => updatePosition();
@@ -69,7 +100,7 @@ export function ProductAutocomplete({
       window.removeEventListener('scroll', onScrollOrResize, true);
       window.removeEventListener('resize', onScrollOrResize);
     };
-  }, [open, value]);
+  }, [open, value, meetsMinChars]);
 
   const handleSelect = (product: Product) => {
     onSelectProduct(product);
@@ -78,6 +109,10 @@ export function ProductAutocomplete({
   };
 
   const handleKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
+    if (!meetsMinChars) {
+      if (e.key === 'Escape') setOpen(false);
+      return;
+    }
     if (!open && (e.key === 'ArrowDown' || e.key === 'ArrowUp')) {
       setOpen(true);
       updatePosition();
@@ -110,17 +145,26 @@ export function ProductAutocomplete({
         placeholder={placeholder}
         autoComplete="off"
         onFocus={() => {
-          setOpen(true);
-          setActiveIndex(0);
-          updatePosition();
+          if (value.trim().length >= minChars) {
+            setOpen(true);
+            setActiveIndex(0);
+            updatePosition();
+          } else {
+            setOpen(false);
+          }
         }}
         onBlur={() => {
           setOpen(false);
         }}
         onChange={(e) => {
-          onTextChange(e.target.value);
-          setOpen(true);
-          setActiveIndex(0);
+          const nextValue = e.target.value;
+          onTextChange(nextValue);
+          const shouldOpen = nextValue.trim().length >= minChars;
+          setOpen(shouldOpen);
+          if (shouldOpen) {
+            setActiveIndex(0);
+            updatePosition();
+          }
         }}
         onKeyDown={handleKeyDown}
         className={
@@ -130,6 +174,7 @@ export function ProductAutocomplete({
         }
       />
       {open &&
+        meetsMinChars &&
         coords &&
         typeof document !== 'undefined' &&
         createPortal(
