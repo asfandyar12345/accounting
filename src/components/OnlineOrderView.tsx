@@ -87,6 +87,7 @@ export function OnlineOrderView() {
     loadSellerCatalog,
     submitOnlineOrder,
     updateOnlineOrderStatus,
+    onlineOrderTabRequest,
   } = useLedger();
 
   const currency = data.settings.currency || 'PKR';
@@ -115,6 +116,16 @@ export function OnlineOrderView() {
   }, [profile, actorUid, data.wholesalers]);
 
   const [tab, setTab] = useState<Tab>('new');
+
+  useEffect(() => {
+    if (!onlineOrderTabRequest) return;
+    if (onlineOrderTabRequest.tab === 'incoming' && !isWholesaler) {
+      setTab('sent');
+    } else {
+      setTab(onlineOrderTabRequest.tab);
+    }
+  }, [onlineOrderTabRequest, isWholesaler]);
+
   const [selectedWholesalerUid, setSelectedWholesalerUid] = useState<string>(
     wholesalers[0]?.ownerUid || ''
   );
@@ -235,6 +246,11 @@ export function OnlineOrderView() {
     [data.onlineOrders, actorUid]
   );
 
+  const pendingIncomingCount = useMemo(
+    () => incomingOrders.filter((o) => o.status === 'pending').length,
+    [incomingOrders]
+  );
+
   const handleWholesalerChange = (uid: string) => {
     setSelectedWholesalerUid(uid);
     setOrderLines([]);
@@ -344,16 +360,21 @@ export function OnlineOrderView() {
           Sent Orders ({sentOrders.length})
         </button>
         {isWholesaler && (
-          <button
-            onClick={() => setTab('incoming')}
-            className={`px-3.5 py-1.5 text-xs font-medium rounded-md transition-colors ${
-              tab === 'incoming'
-                ? 'bg-white text-slate-900 shadow-sm'
-                : 'text-slate-600 hover:text-slate-900'
-            }`}
-          >
-            Incoming Orders ({incomingOrders.length})
-          </button>
+            <button
+              onClick={() => setTab('incoming')}
+              className={`px-3.5 py-1.5 text-xs font-medium rounded-md transition-colors inline-flex items-center gap-1.5 ${
+                tab === 'incoming'
+                  ? 'bg-white text-slate-900 shadow-sm'
+                  : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              Incoming Orders ({incomingOrders.length})
+              {pendingIncomingCount > 0 && (
+                <span className="min-w-[16px] h-4 px-1 rounded-full bg-amber-100 text-amber-800 font-mono tabular-nums text-[10px] font-semibold inline-flex items-center justify-center">
+                  {pendingIncomingCount}
+                </span>
+              )}
+            </button>
         )}
       </div>
 

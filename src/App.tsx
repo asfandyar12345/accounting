@@ -26,6 +26,7 @@ import { DashboardView } from './components/DashboardView';
 import { DocumentsView } from './components/DocumentsView';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { InventoryView } from './components/InventoryView';
+import { NotificationBell } from './components/NotificationBell';
 import { OnboardingForm } from './components/OnboardingForm';
 import { OnlineOrderView } from './components/OnlineOrderView';
 import { ReportsView } from './components/ReportsView';
@@ -53,6 +54,7 @@ function WorkspaceShell() {
     mode,
     authReady,
     user,
+    actorUid,
     data,
     isOnline,
     outbox,
@@ -108,6 +110,9 @@ function WorkspaceShell() {
         (w) => (w.approvalStatus || (w.active ? 'approved' : 'pending')) === 'pending'
       ).length
     : 0;
+  const pendingIncomingOrdersCount = (data.onlineOrders || []).filter(
+    (o) => o.wholesalerUid === actorUid && o.status === 'pending'
+  ).length;
 
   const navigate = (next: AppSection) => {
     setSection(next);
@@ -145,6 +150,11 @@ function WorkspaceShell() {
                   <Icon className="w-4 h-4 shrink-0" />
                   {item.label}
                 </span>
+                {item.id === 'online_orders' && pendingIncomingOrdersCount > 0 && (
+                  <span className="font-mono tabular-nums text-[11px] font-semibold text-teal-700">
+                    {pendingIncomingOrdersCount}
+                  </span>
+                )}
                 {item.id === 'approvals' && pendingApprovalsCount > 0 && (
                   <span className="font-mono tabular-nums text-[11px] font-semibold text-amber-700">
                     {pendingApprovalsCount}
@@ -206,6 +216,11 @@ function WorkspaceShell() {
                       <Icon className="w-4 h-4" />
                       {item.label}
                     </span>
+                    {item.id === 'online_orders' && pendingIncomingOrdersCount > 0 && (
+                      <span className="font-mono tabular-nums text-[11px] font-semibold text-teal-700">
+                        {pendingIncomingOrdersCount}
+                      </span>
+                    )}
                     {item.id === 'approvals' && pendingApprovalsCount > 0 && (
                       <span className="font-mono tabular-nums text-[11px] font-semibold text-amber-700">
                         {pendingApprovalsCount}
@@ -242,7 +257,8 @@ function WorkspaceShell() {
             <span className="text-sm font-semibold text-slate-900 truncate">{activeNav.label}</span>
           </div>
 
-          <div className="flex items-center gap-2 sm:gap-4 shrink-0">
+          <div className="flex items-center gap-1.5 sm:gap-3 shrink-0">
+            <NotificationBell onNavigate={navigate} />
             <button
               onClick={() => navigate('sync')}
               className={`text-[11px] sm:text-xs font-medium inline-flex items-center gap-1 whitespace-nowrap shrink-0 ${

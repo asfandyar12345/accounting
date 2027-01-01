@@ -1,4 +1,9 @@
-import type { OutboxMutation, SyncConflict, WorkspaceSnapshot } from '../types/accounting';
+import type {
+  AppNotification,
+  OutboxMutation,
+  SyncConflict,
+  WorkspaceSnapshot,
+} from '../types/accounting';
 
 const DB_NAME = 'ledgercore_offline_db';
 const DB_VERSION = 1;
@@ -115,4 +120,15 @@ export async function loadConflicts(scopeId: string): Promise<SyncConflict[]> {
 
 export async function saveConflicts(scopeId: string, conflicts: SyncConflict[]): Promise<void> {
   return idbSet(scopedKey('sync_conflicts', scopeId), conflicts);
+}
+
+export async function loadNotifications(scopeId: string): Promise<AppNotification[]> {
+  return (await idbGet<AppNotification[]>(scopedKey('notifications', scopeId))) || [];
+}
+
+export async function saveNotifications(
+  scopeId: string,
+  notifications: AppNotification[]
+): Promise<void> {
+  return idbSet(scopedKey('notifications', scopeId), notifications);
 }

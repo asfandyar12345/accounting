@@ -450,3 +450,16 @@ export type AppSection =
   | 'approvals'
   | 'sync'
   | 'settings';
+
+export type NotificationKind = 'new_order' | 'order_status' | 'new_document';
+
+export interface AppNotification {
+  id: string;
+  kind: NotificationKind;
+  title: string;
+  message: string;
+  createdAt: string;
+  read: boolean;
+  targetSection?: AppSection;
+  targetTab?: 'sent' | 'incoming';
+}

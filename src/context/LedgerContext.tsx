@@ -5,6 +5,7 @@ import {
   buildJournalForDocument,
   buildJournalForPayment,
   buildJournalForStockAdjustment,
+  formatCurrency,
   getDocPrefix,
   round2,
   todayIso,
@@ -31,6 +32,8 @@ import {
   flushOutboxQueue,
   pullWorkspaceFromFirestore,
   saveBusinessProfileRemote,
+  subscribeToDocumentsForUser,
+  subscribeToOnlineOrdersForUser,
   syncWholesalerCatalogItem,
   updateOnlineOrderStatusRemote,
   updateWholesalerApprovalRemote,
@@ -39,20 +42,25 @@ import {
   getDeviceId,
   loadConflicts,
   loadLocalSnapshot,
+  loadNotifications,
   loadOutbox,
   nextProvisionalDocNumber,
   saveConflicts,
   saveLocalSnapshot,
+  saveNotifications,
   saveOutbox,
 } from '../lib/offlineStore';
 import { buildEmptyWorkspace, buildSampleWorkspace } from '../lib/seedData';
 import {
   ROLE_PERMISSIONS,
   type Account,
+  type AppNotification,
+  type AppSection,
   type AuditLog,
   type BusinessProfile,
   type Contact,
   type JournalEntry,
+  type NotificationKind,
   type OnlineOrder,
   type OnlineOrderItem,
   type OnlineOrderStatus,
@@ -101,6 +109,13 @@ interface LedgerContextValue {
   toasts: ToastMessage[];
   pushToast: (tone: ToastMessage['tone'], text: string) => void;
   dismissToast: (id: string) => void;
+  notifications: AppNotification[];
+  unreadNotificationsCount: number;
+  markNotificationRead: (id: string) => void;
+  markAllNotificationsRead: () => void;
+  clearNotifications: () => void;
+  onlineOrderTabRequest: { tab: 'new' | 'sent' | 'incoming'; seq: number } | null;
+  requestOnlineOrderTab: (tab: 'new' | 'sent' | 'incoming') => void;
   setSimulatedOffline: (offline: boolean) => void;
   enterSandboxMode: (loadSample?: boolean) => void;
   signInGoogle: () => Promise<void>;
@@ -266,6 +281,11 @@ export function LedgerProvider({ children }: { children: React.ReactNode }) {
   const [conflicts, setConflicts] = useState<SyncConflict[]>([]);
   const [lastSyncedAt, setLastSyncedAt] = useState<string | null>(null);
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
+  const [notifications, setNotifications] = useState<AppNotification[]>([]);
+  const [onlineOrderTabRequest, setOnlineOrderTabRequest] = useState<{
+    tab: 'new' | 'sent' | 'incoming';
+    seq: number;
+  } | null>(null);
   const [myWholesalerStatus, setMyWholesalerStatus] = useState<Wholesaler | null>(null);
   const [approvalRequests, setApprovalRequests] = useState<Wholesaler[]>([]);
 
@@ -288,16 +308,69 @@ export function LedgerProvider({ children }: { children: React.ReactNode }) {
   const conflictsRef = useRef(conflicts);
   conflictsRef.current = conflicts;
 
+  const seenLocalOrderIdsRef = useRef<Set<string>>(new Set());
+  const seenLocalOrderStatusesRef = useRef<Map<string, OnlineOrderStatus>>(new Map());
+  const seenLocalDocIdsRef = useRef<Set<string>>(new Set());
+
   const pushToast = useCallback((tone: ToastMessage['tone'], text: string) => {
     const id = uid('toast');
     setToasts((prev) => [...prev.slice(-3), { id, tone, text }]);
     setTimeout(() => {
       setToasts((prev) => prev.filter((t) => t.id !== id));
-    }, 4200);
+    }, 4500);
   }, []);
 
   const dismissToast = useCallback((id: string) => {
     setToasts((prev) => prev.filter((t) => t.id !== id));
+  }, []);
+
+  const addNotification = useCallback(
+    (input: {
+      kind: NotificationKind;
+      title: string;
+      message: string;
+      targetSection?: AppSection;
+      targetTab?: 'sent' | 'incoming';
+      toastTone?: ToastMessage['tone'];
+      skipToast?: boolean;
+    }) => {
+      const entry: AppNotification = {
+        id: uid('notif'),
+        kind: input.kind,
+        title: input.title,
+        message: input.message,
+        createdAt: new Date().toISOString(),
+        read: false,
+        targetSection: input.targetSection,
+        targetTab: input.targetTab,
+      };
+      setNotifications((prev) => [entry, ...prev].slice(0, 50));
+      if (!input.skipToast) {
+        pushToast(input.toastTone || 'info', `${input.title}: ${input.message}`);
+      }
+    },
+    [pushToast]
+  );
+
+  const unreadNotificationsCount = useMemo(
+    () => notifications.filter((n) => !n.read).length,
+    [notifications]
+  );
+
+  const markNotificationRead = useCallback((id: string) => {
+    setNotifications((prev) => prev.map((n) => (n.id === id ? { ...n, read: true } : n)));
+  }, []);
+
+  const markAllNotificationsRead = useCallback(() => {
+    setNotifications((prev) => prev.map((n) => ({ ...n, read: true })));
+  }, []);
+
+  const clearNotifications = useCallback(() => {
+    setNotifications([]);
+  }, []);
+
+  const requestOnlineOrderTab = useCallback((tab: 'new' | 'sent' | 'incoming') => {
+    setOnlineOrderTabRequest({ tab, seq: Date.now() });
   }, []);
 
   // Check Firestore reachability on mount (never loads another user's local cache)
@@ -336,6 +409,12 @@ export function LedgerProvider({ children }: { children: React.ReactNode }) {
     }
   }, [conflicts, storageScope]);
 
+  useEffect(() => {
+    if (storageScope && hydratedScopeRef.current === storageScope) {
+      saveNotifications(storageScope, notifications);
+    }
+  }, [notifications, storageScope]);
+
   // Auth gate & strict per-user tenant workspace bootstrap
   useEffect(() => {
     const unsub = onAuthStateChanged(auth, async (fbUser) => {
@@ -343,6 +422,10 @@ export function LedgerProvider({ children }: { children: React.ReactNode }) {
         setUser(null);
         setMyWholesalerStatus(null);
         setApprovalRequests([]);
+        setNotifications([]);
+        seenLocalOrderIdsRef.current.clear();
+        seenLocalOrderStatusesRef.current.clear();
+        seenLocalDocIdsRef.current.clear();
         setAuthReady(true);
         return;
       }
@@ -353,24 +436,30 @@ export function LedgerProvider({ children }: { children: React.ReactNode }) {
       setData(emptyForUser);
       setOutbox([]);
       setConflicts([]);
+      setNotifications([]);
       setLastSyncedAt(null);
       setMyWholesalerStatus(null);
       setApprovalRequests([]);
+      seenLocalOrderIdsRef.current.clear();
+      seenLocalOrderStatusesRef.current.clear();
+      seenLocalDocIdsRef.current.clear();
       setUser(fbUser);
       setCloudRole('Admin');
       setMode('cloud');
 
       try {
         // Load ONLY this user's scoped local IndexedDB cache first
-        const [localSnap, localOutbox, localConflicts] = await Promise.all([
+        const [localSnap, localOutbox, localConflicts, localNotifications] = await Promise.all([
           loadLocalSnapshot(fbUser.uid),
           loadOutbox(fbUser.uid),
           loadConflicts(fbUser.uid),
+          loadNotifications(fbUser.uid),
         ]);
         const baseFallback = localSnap || emptyForUser;
         if (localSnap) setData(localSnap);
         setOutbox(localOutbox);
         setConflicts(localConflicts);
+        setNotifications(localNotifications);
 
         // Ensure owner's private member profile and tenant root document exist
         const mRef = doc(db, 'members', fbUser.uid);
@@ -629,9 +718,13 @@ export function LedgerProvider({ children }: { children: React.ReactNode }) {
     setData(buildEmptyWorkspace());
     setOutbox([]);
     setConflicts([]);
+    setNotifications([]);
     setLastSyncedAt(null);
     setMyWholesalerStatus(null);
     setApprovalRequests([]);
+    seenLocalOrderIdsRef.current.clear();
+    seenLocalOrderStatusesRef.current.clear();
+    seenLocalDocIdsRef.current.clear();
   }, [mode]);
 
   const loadSampleData = useCallback(() => {
@@ -1011,9 +1104,10 @@ export function LedgerProvider({ children }: { children: React.ReactNode }) {
         updatedAt: now,
       };
 
+      seenLocalOrderIdsRef.current.add(order.id);
       setData((prev) => ({
         ...prev,
-        onlineOrders: [order, ...(prev.onlineOrders || [])],
+        onlineOrders: [order, ...(prev.onlineOrders || []).filter((o) => o.id !== order.id)],
       }));
 
       if (mode === 'cloud' && isOnline && user) {
@@ -1025,15 +1119,26 @@ export function LedgerProvider({ children }: { children: React.ReactNode }) {
         }
       }
 
-      pushToast('success', `Online order ${order.orderNumber} placed with ${order.wholesalerName}.`);
+      const currency = dataRef.current.settings.currency || 'PKR';
+      addNotification({
+        kind: 'new_order',
+        title: 'New order placed',
+        message: `${order.orderNumber} to ${order.wholesalerName} (${formatCurrency(order.totalAmount, currency)})`,
+        targetSection: 'online_orders',
+        targetTab: 'sent',
+        toastTone: 'success',
+      });
       return order;
     },
-    [actorUid, mode, isOnline, user, pushToast]
+    [actorUid, mode, isOnline, user, pushToast, addNotification]
   );
 
   const updateOnlineOrderStatus = useCallback(
     async (orderId: string, status: OnlineOrderStatus) => {
+      const target = (dataRef.current.onlineOrders || []).find((o) => o.id === orderId);
+      const prevStatus = target?.status;
       const now = new Date().toISOString();
+      seenLocalOrderStatusesRef.current.set(orderId, status);
       setData((prev) => ({
         ...prev,
         onlineOrders: (prev.onlineOrders || []).map((o) =>
@@ -1044,14 +1149,125 @@ export function LedgerProvider({ children }: { children: React.ReactNode }) {
         try {
           await updateOnlineOrderStatusRemote(orderId, status);
         } catch (err) {
+          seenLocalOrderStatusesRef.current.delete(orderId);
+          if (prevStatus) {
+            setData((prev) => ({
+              ...prev,
+              onlineOrders: (prev.onlineOrders || []).map((o) =>
+                o.id === orderId ? { ...o, status: prevStatus } : o
+              ),
+            }));
+          }
           pushToast('error', err instanceof Error ? err.message : 'Failed to update order status in cloud.');
           return;
         }
       }
-      pushToast('success', `Order status updated to ${status}.`);
+      const orderLabel = target?.orderNumber || 'Order';
+      const statusLabel = status.charAt(0).toUpperCase() + status.slice(1);
+      addNotification({
+        kind: 'order_status',
+        title: 'Order status updated',
+        message: `${orderLabel} is now ${statusLabel}.`,
+        targetSection: 'online_orders',
+        targetTab: target?.wholesalerUid === actorUid ? 'incoming' : 'sent',
+        toastTone: 'success',
+      });
     },
-    [mode, isOnline, user, pushToast]
+    [mode, isOnline, user, actorUid, pushToast, addNotification]
   );
+
+  // Real-time Firestore listeners for instant order & document updates + live notifications
+  useEffect(() => {
+    if (mode !== 'cloud' || !authReady || !user?.uid) return;
+    const currentUid = user.uid;
+
+    const unsubOrders = subscribeToOnlineOrdersForUser(currentUid, {
+      onOrdersUpdated: (orders) => {
+        if (auth.currentUser?.uid !== currentUid) return;
+        setData((prev) => ({ ...prev, onlineOrders: orders }));
+      },
+      onOrderAdded: (order, orderRole) => {
+        if (auth.currentUser?.uid !== currentUid) return;
+        if (seenLocalOrderIdsRef.current.has(order.id)) return;
+        const currency = dataRef.current.settings.currency || 'PKR';
+        if (orderRole === 'seller') {
+          addNotification({
+            kind: 'new_order',
+            title: 'New order received',
+            message: `${order.orderNumber} from ${order.buyerBusinessName} (${formatCurrency(order.totalAmount, currency)})`,
+            targetSection: 'online_orders',
+            targetTab: 'incoming',
+            toastTone: 'info',
+          });
+        } else {
+          addNotification({
+            kind: 'new_order',
+            title: 'New order placed',
+            message: `${order.orderNumber} to ${order.wholesalerName} (${formatCurrency(order.totalAmount, currency)})`,
+            targetSection: 'online_orders',
+            targetTab: 'sent',
+            toastTone: 'info',
+          });
+        }
+      },
+      onOrderStatusChanged: (order, previousStatus, nextStatus) => {
+        if (auth.currentUser?.uid !== currentUid) return;
+        const localStatus = seenLocalOrderStatusesRef.current.get(order.id);
+        if (localStatus === nextStatus) {
+          seenLocalOrderStatusesRef.current.delete(order.id);
+          return;
+        }
+        const prevLabel = previousStatus.charAt(0).toUpperCase() + previousStatus.slice(1);
+        const nextLabel = nextStatus.charAt(0).toUpperCase() + nextStatus.slice(1);
+        addNotification({
+          kind: 'order_status',
+          title: 'Order status updated',
+          message: `${order.orderNumber}: ${prevLabel} → ${nextLabel}`,
+          targetSection: 'online_orders',
+          targetTab: order.wholesalerUid === currentUid ? 'incoming' : 'sent',
+          toastTone: 'info',
+        });
+      },
+    });
+
+    const unsubDocs = subscribeToDocumentsForUser(currentUid, {
+      onDocumentsUpdated: (remoteDocs) => {
+        if (auth.currentUser?.uid !== currentUid) return;
+        const docMutations = outboxRef.current.filter(
+          (m) => m.collection === 'documents' && m.status !== 'conflict'
+        );
+        setData((prev) => {
+          const merged = overlayPendingMutations(
+            { ...prev, documents: remoteDocs },
+            docMutations
+          );
+          return { ...prev, documents: merged.documents };
+        });
+      },
+      onDocumentAdded: (docRecord) => {
+        if (auth.currentUser?.uid !== currentUid) return;
+        if (seenLocalDocIdsRef.current.has(docRecord.id)) return;
+        const currency = dataRef.current.settings.currency || 'PKR';
+        const label = docRecord.docType.replace('_', ' ');
+        const capLabel = label.charAt(0).toUpperCase() + label.slice(1);
+        addNotification({
+          kind: 'new_document',
+          title: `New ${capLabel} created`,
+          message: `${docRecord.docNumber} for ${docRecord.contactName} (${formatCurrency(docRecord.totalAmount, currency)})`,
+          targetSection:
+            docRecord.docType === 'bill' || docRecord.docType === 'purchase_return'
+              ? 'purchases'
+              : 'sales',
+          toastTone: 'info',
+        });
+      },
+    });
+
+    return () => {
+      unsubOrders();
+      unsubDocs();
+    };
+  }, [mode, authReady, user?.uid, addNotification]);
 
   const saveTaxRate = useCallback(
     (rate: Omit<TaxRate, 'updatedAt' | 'updatedBy'>) => {
@@ -1323,7 +1539,21 @@ export function LedgerProvider({ children }: { children: React.ReactNode }) {
         enqueueMutation('stockAdjustments', adj.id, 'create', adj as unknown as Record<string, unknown>);
       });
 
+      seenLocalDocIdsRef.current.add(docRecord.id);
       appendAuditLog('CREATE_DOCUMENT', docRecord.docType, docRecord.id, `Created ${docRecord.docNumber} for ${docRecord.contactName} (${docRecord.totalAmount.toFixed(2)})`);
+      const currency = dataRef.current.settings.currency || 'PKR';
+      const label = docRecord.docType.replace('_', ' ');
+      const capLabel = label.charAt(0).toUpperCase() + label.slice(1);
+      addNotification({
+        kind: 'new_document',
+        title: `New ${capLabel} created`,
+        message: `${docRecord.docNumber} for ${docRecord.contactName} (${formatCurrency(docRecord.totalAmount, currency)})`,
+        targetSection:
+          docRecord.docType === 'bill' || docRecord.docType === 'purchase_return'
+            ? 'purchases'
+            : 'sales',
+        skipToast: true,
+      });
       pushToast(
         isProvisional ? 'warning' : 'success',
         isProvisional
@@ -1332,7 +1562,7 @@ export function LedgerProvider({ children }: { children: React.ReactNode }) {
       );
       return docRecord;
     },
-    [isOnline, mode, user, actorUid, allocateLocalDocNumber, enqueueMutation, appendAuditLog, pushToast]
+    [isOnline, mode, user, actorUid, allocateLocalDocNumber, enqueueMutation, appendAuditLog, pushToast, addNotification]
   );
 
   const convertQuotationToInvoice = useCallback(
@@ -1554,6 +1784,13 @@ export function LedgerProvider({ children }: { children: React.ReactNode }) {
     toasts,
     pushToast,
     dismissToast,
+    notifications,
+    unreadNotificationsCount,
+    markNotificationRead,
+    markAllNotificationsRead,
+    clearNotifications,
+    onlineOrderTabRequest,
+    requestOnlineOrderTab,
     setSimulatedOffline,
     enterSandboxMode,
     signInGoogle,

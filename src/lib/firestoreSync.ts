@@ -5,6 +5,7 @@ import {
   getDoc,
   getDocs,
   limit,
+  onSnapshot,
   query,
   runTransaction,
   serverTimestamp,
@@ -22,6 +23,7 @@ import type {
   Product,
   SyncCollection,
   SyncConflict,
+  TradeDocument,
   Wholesaler,
   WholesalerApprovalStatus,
   WholesalerCatalogItem,
@@ -729,4 +731,178 @@ export async function updateOnlineOrderStatusRemote(
   } catch (err) {
     handleFirestoreError(err, OperationType.UPDATE, path);
   }
+}
+
+export function subscribeToOnlineOrdersForUser(
+  uid: string,
+  callbacks: {
+    onOrdersUpdated: (orders: OnlineOrder[]) => void;
+    onOrderAdded?: (order: OnlineOrder, role: 'buyer' | 'seller') => void;
+    onOrderStatusChanged?: (
+      order: OnlineOrder,
+      previousStatus: OnlineOrderStatus,
+      nextStatus: OnlineOrderStatus
+    ) => void;
+    onError?: (err: Error) => void;
+  }
+): () => void {
+  const buyerMap = new Map<string, OnlineOrder>();
+  const sellerMap = new Map<string, OnlineOrder>();
+  const knownStatuses = new Map<string, OnlineOrderStatus>();
+  let buyerInitialized = false;
+  let sellerInitialized = false;
+
+  const emitMerged = () => {
+    const merged = new Map<string, OnlineOrder>();
+    for (const [id, order] of buyerMap.entries()) merged.set(id, order);
+    for (const [id, order] of sellerMap.entries()) merged.set(id, order);
+    const list = Array.from(merged.values()).sort((a, b) =>
+      b.createdAt.localeCompare(a.createdAt)
+    );
+    callbacks.onOrdersUpdated(list);
+  };
+
+  const handleSnapshot = (
+    snap: {
+      docs: Array<{ id: string; data: () => Record<string, unknown> }>;
+      docChanges: () => Array<{
+        type: 'added' | 'modified' | 'removed';
+        doc: { id: string; data: () => Record<string, unknown> };
+      }>;
+    },
+    targetMap: Map<string, OnlineOrder>,
+    role: 'buyer' | 'seller',
+    isInitialized: () => boolean,
+    markInitialized: () => void
+  ) => {
+    const nextMap = new Map<string, OnlineOrder>();
+    for (const d of snap.docs) {
+      const normalized = normalizeDoc<OnlineOrder>(d.data(), d.id);
+      nextMap.set(d.id, normalized);
+    }
+
+    const ready = isInitialized();
+    const changes = snap.docChanges();
+    const prevKnown = new Map(knownStatuses);
+
+    // Update target map & tracked statuses before emitting callbacks
+    targetMap.clear();
+    for (const [id, order] of nextMap.entries()) {
+      targetMap.set(id, order);
+      knownStatuses.set(id, order.status);
+    }
+
+    if (ready) {
+      for (const change of changes) {
+        const order = nextMap.get(change.doc.id);
+        if (!order) continue;
+        if (change.type === 'added' && !prevKnown.has(order.id)) {
+          callbacks.onOrderAdded?.(order, role);
+        } else if (change.type === 'modified') {
+          const prevStatus = prevKnown.get(order.id);
+          if (prevStatus && prevStatus !== order.status) {
+            callbacks.onOrderStatusChanged?.(order, prevStatus, order.status);
+          }
+        }
+      }
+    } else {
+      markInitialized();
+    }
+
+    emitMerged();
+  };
+
+  const buyerQuery = query(
+    collection(db, 'onlineOrders'),
+    where('buyerUid', '==', uid),
+    limit(100)
+  );
+  const sellerQuery = query(
+    collection(db, 'onlineOrders'),
+    where('wholesalerUid', '==', uid),
+    limit(100)
+  );
+
+  const unsubBuyer = onSnapshot(
+    buyerQuery,
+    (snap) =>
+      handleSnapshot(
+        snap,
+        buyerMap,
+        'buyer',
+        () => buyerInitialized,
+        () => {
+          buyerInitialized = true;
+        }
+      ),
+    (err) => {
+      console.warn('Real-time buyer orders listener error:', err);
+      callbacks.onError?.(err);
+    }
+  );
+
+  const unsubSeller = onSnapshot(
+    sellerQuery,
+    (snap) =>
+      handleSnapshot(
+        snap,
+        sellerMap,
+        'seller',
+        () => sellerInitialized,
+        () => {
+          sellerInitialized = true;
+        }
+      ),
+    (err) => {
+      console.warn('Real-time seller orders listener error:', err);
+      callbacks.onError?.(err);
+    }
+  );
+
+  return () => {
+    unsubBuyer();
+    unsubSeller();
+  };
+}
+
+export function subscribeToDocumentsForUser(
+  uid: string,
+  callbacks: {
+    onDocumentsUpdated: (docs: TradeDocument[]) => void;
+    onDocumentAdded?: (doc: TradeDocument) => void;
+    onError?: (err: Error) => void;
+  }
+): () => void {
+  const seenIds = new Set<string>();
+  let initialized = false;
+
+  const docsQuery = query(tenantCollectionRef(uid, 'documents'), limit(300));
+  return onSnapshot(
+    docsQuery,
+    (snap) => {
+      const list = snap.docs
+        .map((d) => normalizeDoc<TradeDocument>(d.data() as Record<string, unknown>, d.id))
+        .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+
+      if (initialized) {
+        for (const change of snap.docChanges()) {
+          if (change.type === 'added' && !seenIds.has(change.doc.id)) {
+            const added = list.find((item) => item.id === change.doc.id);
+            if (added) {
+              callbacks.onDocumentAdded?.(added);
+            }
+          }
+        }
+      } else {
+        initialized = true;
+      }
+
+      for (const item of list) seenIds.add(item.id);
+      callbacks.onDocumentsUpdated(list);
+    },
+    (err) => {
+      console.warn('Real-time documents listener error:', err);
+      callbacks.onError?.(err);
+    }
+  );
 }
