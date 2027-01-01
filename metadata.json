@@ -1,0 +1,6 @@
+{
+  "name": "LedgerCore",
+  "description": "Offline-first double-entry accounting, inventory management, invoicing, tax engine, and financial reporting workspace with role-based access control.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

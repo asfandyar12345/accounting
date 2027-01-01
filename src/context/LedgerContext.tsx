@@ -1,0 +1,1320 @@
+import { onAuthStateChanged, type User } from 'firebase/auth';
+import { doc, getDoc, serverTimestamp, setDoc } from 'firebase/firestore';
+import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  buildJournalForDocument,
+  buildJournalForPayment,
+  buildJournalForStockAdjustment,
+  getDocPrefix,
+  round2,
+  todayIso,
+  uid,
+} from '../lib/accountingEngine';
+import {
+  auth,
+  BOOTSTRAPPED_ADMIN_EMAIL,
+  db,
+  signInWithGooglePopup,
+  signOutAccount,
+  testFirestoreConnection,
+} from '../lib/firebase';
+import {
+  createOnlineOrderRemote,
+  fetchBusinessProfile,
+  fetchOnlineOrdersForUser,
+  fetchWholesalersWithCatalog,
+  flushOutboxQueue,
+  pullWorkspaceFromFirestore,
+  saveBusinessProfileRemote,
+  syncWholesalerCatalogItem,
+  updateOnlineOrderStatusRemote,
+} from '../lib/firestoreSync';
+import {
+  getDeviceId,
+  loadConflicts,
+  loadLocalSnapshot,
+  loadOutbox,
+  nextProvisionalDocNumber,
+  saveConflicts,
+  saveLocalSnapshot,
+  saveOutbox,
+} from '../lib/offlineStore';
+import { buildEmptyWorkspace, buildSampleWorkspace } from '../lib/seedData';
+import {
+  ROLE_PERMISSIONS,
+  type Account,
+  type AuditLog,
+  type BusinessProfile,
+  type Contact,
+  type JournalEntry,
+  type OnlineOrder,
+  type OnlineOrderItem,
+  type OnlineOrderStatus,
+  type OrgMember,
+  type OrgSettings,
+  type OutboxMutation,
+  type Payment,
+  type PaymentMethod,
+  type Product,
+  type ProductCategory,
+  type RolePermissions,
+  type StockAdjustment,
+  type SyncCollection,
+  type SyncConflict,
+  type TaxRate,
+  type TradeDocument,
+  type UserRole,
+  type Wholesaler,
+  type WorkspaceSnapshot,
+} from '../types/accounting';
+
+export type WorkspaceMode = 'unselected' | 'cloud' | 'sandbox';
+
+interface ToastMessage {
+  id: string;
+  tone: 'success' | 'warning' | 'error' | 'info';
+  text: string;
+}
+
+interface LedgerContextValue {
+  mode: WorkspaceMode;
+  authReady: boolean;
+  user: User | null;
+  actorUid: string;
+  role: UserRole;
+  permissions: RolePermissions;
+  data: WorkspaceSnapshot;
+  isOnline: boolean;
+  simulatedOffline: boolean;
+  isSyncing: boolean;
+  outbox: OutboxMutation[];
+  conflicts: SyncConflict[];
+  lastSyncedAt: string | null;
+  toasts: ToastMessage[];
+  dismissToast: (id: string) => void;
+  setSimulatedOffline: (offline: boolean) => void;
+  enterSandboxMode: (loadSample?: boolean) => void;
+  signInGoogle: () => Promise<void>;
+  signOutWorkspace: () => Promise<void>;
+  setSandboxRole: (role: UserRole) => void;
+  loadSampleData: () => void;
+  clearWorkspaceData: () => void;
+  triggerSync: () => Promise<void>;
+  resolveConflict: (conflictId: string, resolution: 'local' | 'remote') => Promise<void>;
+  simulateTestConflict: () => void;
+
+  // Domain mutations
+  updateSettings: (next: Partial<OrgSettings>) => void;
+  saveBusinessProfile: (input: {
+    businessName: string;
+    email: string;
+    phone?: string;
+    address: string;
+    isOnlineWholesaler: boolean;
+    isLicensedPharmacist: boolean;
+  }) => Promise<boolean>;
+  refreshWholesalers: () => Promise<void>;
+  submitOnlineOrder: (input: {
+    wholesaler: Wholesaler;
+    buyerBusinessName: string;
+    buyerPhone?: string;
+    buyerAddress?: string;
+    notes?: string;
+    items: OnlineOrderItem[];
+  }) => Promise<OnlineOrder | null>;
+  updateOnlineOrderStatus: (orderId: string, status: OnlineOrderStatus) => Promise<void>;
+  saveTaxRate: (rate: Omit<TaxRate, 'updatedAt' | 'updatedBy'>) => void;
+  saveCategory: (cat: Omit<ProductCategory, 'updatedAt' | 'updatedBy'>) => void;
+  saveProduct: (product: Omit<Product, 'id' | 'sku' | 'unit' | 'version' | 'updatedAt' | 'updatedBy' | 'deviceId'> & { id?: string; sku?: string; unit?: string }) => void;
+  adjustStock: (productId: string, quantityDelta: number, reason: string, reference?: string) => void;
+  saveContact: (contact: Omit<Contact, 'id' | 'version' | 'updatedAt' | 'updatedBy' | 'deviceId'> & { id?: string }) => void;
+  createTradeDocument: (
+    input: Omit<TradeDocument, 'id' | 'docNumber' | 'isProvisional' | 'version' | 'createdAt' | 'updatedAt' | 'createdBy' | 'deviceId'>,
+    initialPayment?: { amount: number; method: PaymentMethod; accountId: string; reference?: string }
+  ) => TradeDocument | null;
+  convertQuotationToInvoice: (quoteId: string) => TradeDocument | null;
+  voidTradeDocument: (docId: string) => void;
+  recordPayment: (input: {
+    docId: string;
+    amount: number;
+    method: PaymentMethod;
+    paymentDate: string;
+    accountId: string;
+    reference?: string;
+    notes?: string;
+  }) => void;
+  saveAccount: (acc: Omit<Account, 'updatedAt' | 'updatedBy'>) => void;
+  postManualJournal: (entry: {
+    entryDate: string;
+    description: string;
+    lines: Array<{ accountId: string; debit: number; credit: number; memo?: string }>;
+  }) => boolean;
+  voidJournalEntry: (entryId: string) => void;
+  updateMemberRole: (targetUid: string, nextRole: UserRole, active: boolean) => Promise<void>;
+}
+
+const LedgerContext = createContext<LedgerContextValue | null>(null);
+
+export function LedgerProvider({ children }: { children: React.ReactNode }) {
+  const [mode, setMode] = useState<WorkspaceMode>('unselected');
+  const [authReady, setAuthReady] = useState(false);
+  const [user, setUser] = useState<User | null>(null);
+  const [cloudRole, setCloudRole] = useState<UserRole>('Viewer');
+  const [sandboxRole, setSandboxRoleState] = useState<UserRole>('Admin');
+  const [data, setData] = useState<WorkspaceSnapshot>(() => buildEmptyWorkspace());
+  const [networkOnline, setNetworkOnline] = useState<boolean>(
+    typeof navigator !== 'undefined' ? navigator.onLine : true
+  );
+  const [simulatedOffline, setSimulatedOffline] = useState(false);
+  const [isSyncing, setIsSyncing] = useState(false);
+  const [outbox, setOutbox] = useState<OutboxMutation[]>([]);
+  const [conflicts, setConflicts] = useState<SyncConflict[]>([]);
+  const [lastSyncedAt, setLastSyncedAt] = useState<string | null>(null);
+  const [toasts, setToasts] = useState<ToastMessage[]>([]);
+
+  const isOnline = networkOnline && !simulatedOffline;
+  const role: UserRole = mode === 'cloud' ? cloudRole : sandboxRole;
+  const permissions = useMemo(() => ROLE_PERMISSIONS[role], [role]);
+  const actorUid = mode === 'cloud' && user ? user.uid : 'local-sandbox';
+
+  const dataRef = useRef(data);
+  dataRef.current = data;
+  const outboxRef = useRef(outbox);
+  outboxRef.current = outbox;
+  const conflictsRef = useRef(conflicts);
+  conflictsRef.current = conflicts;
+
+  const pushToast = useCallback((tone: ToastMessage['tone'], text: string) => {
+    const id = uid('toast');
+    setToasts((prev) => [...prev.slice(-3), { id, tone, text }]);
+    setTimeout(() => {
+      setToasts((prev) => prev.filter((t) => t.id !== id));
+    }, 4200);
+  }, []);
+
+  const dismissToast = useCallback((id: string) => {
+    setToasts((prev) => prev.filter((t) => t.id !== id));
+  }, []);
+
+  // Load local offline snapshot & queues on mount
+  useEffect(() => {
+    let active = true;
+    (async () => {
+      const [localSnap, localOutbox, localConflicts] = await Promise.all([
+        loadLocalSnapshot(),
+        loadOutbox(),
+        loadConflicts(),
+      ]);
+      if (!active) return;
+      if (localSnap) setData(localSnap);
+      if (localOutbox.length) setOutbox(localOutbox);
+      if (localConflicts.length) setConflicts(localConflicts);
+      testFirestoreConnection();
+    })();
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  // Network listeners
+  useEffect(() => {
+    const onOnline = () => setNetworkOnline(true);
+    const onOffline = () => setNetworkOnline(false);
+    window.addEventListener('online', onOnline);
+    window.addEventListener('offline', onOffline);
+    return () => {
+      window.removeEventListener('online', onOnline);
+      window.removeEventListener('offline', onOffline);
+    };
+  }, []);
+
+  // Persist changes locally to IndexedDB whenever data/outbox/conflicts change
+  useEffect(() => {
+    if (mode !== 'unselected') saveLocalSnapshot(data);
+  }, [data, mode]);
+
+  useEffect(() => {
+    saveOutbox(outbox);
+  }, [outbox]);
+
+  useEffect(() => {
+    saveConflicts(conflicts);
+  }, [conflicts]);
+
+  // Auth gate & Firestore role bootstrap
+  useEffect(() => {
+    const unsub = onAuthStateChanged(auth, async (fbUser) => {
+      setUser(fbUser);
+      if (!fbUser) {
+        setAuthReady(true);
+        return;
+      }
+
+      try {
+        const isBootAdmin =
+          fbUser.emailVerified && fbUser.email?.toLowerCase() === BOOTSTRAPPED_ADMIN_EMAIL.toLowerCase();
+        const mRef = doc(db, 'members', fbUser.uid);
+        const mSnap = await getDoc(mRef);
+        let resolvedRole: UserRole = isBootAdmin ? 'Admin' : 'Viewer';
+
+        if (mSnap.exists()) {
+          const m = mSnap.data() as OrgMember;
+          resolvedRole = isBootAdmin ? 'Admin' : m.role;
+        } else if (fbUser.emailVerified && fbUser.email) {
+          await setDoc(mRef, {
+            uid: fbUser.uid,
+            email: fbUser.email,
+            displayName: fbUser.displayName || fbUser.email.split('@')[0],
+            role: resolvedRole,
+            active: true,
+            updatedAt: serverTimestamp(),
+          });
+        }
+
+        setCloudRole(resolvedRole);
+        setMode('cloud');
+        const [pulled, profile, wholesalers, onlineOrders] = await Promise.all([
+          pullWorkspaceFromFirestore(
+            dataRef.current,
+            resolvedRole === 'Admin',
+            resolvedRole === 'Admin' || resolvedRole === 'Accountant'
+          ),
+          fetchBusinessProfile(fbUser.uid).catch(() => null),
+          fetchWholesalersWithCatalog().catch(() => [] as Wholesaler[]),
+          fetchOnlineOrdersForUser(fbUser.uid).catch(() => [] as OnlineOrder[]),
+        ]);
+        setData({
+          ...pulled,
+          businessProfile: profile || dataRef.current.businessProfile,
+          wholesalers,
+          onlineOrders,
+        });
+        setLastSyncedAt(new Date().toISOString());
+      } catch (err) {
+        console.warn('Cloud bootstrap fell back to local offline cache:', err);
+        setMode('cloud');
+      } finally {
+        setAuthReady(true);
+      }
+    });
+    return () => unsub();
+  }, []);
+
+  const enqueueMutation = useCallback(
+    (
+      collection: SyncCollection,
+      docId: string,
+      operation: 'create' | 'update' | 'delete',
+      payload: Record<string, unknown>,
+      baseVersion?: number
+    ) => {
+      if (mode !== 'cloud') return;
+      const mut: OutboxMutation = {
+        id: uid('mut'),
+        collection,
+        docId,
+        operation,
+        payload,
+        baseVersion,
+        status: 'pending',
+        attempts: 0,
+        createdAt: new Date().toISOString(),
+      };
+      setOutbox((prev) => [...prev, mut]);
+    },
+    [mode]
+  );
+
+  const triggerSync = useCallback(async () => {
+    if (mode !== 'cloud' || !user) {
+      pushToast('info', 'Offline sandbox stores all data locally in IndexedDB.');
+      return;
+    }
+    if (!isOnline) {
+      pushToast('warning', 'Currently offline. Pending changes remain safely queued.');
+      return;
+    }
+    if (isSyncing) return;
+
+    setIsSyncing(true);
+    try {
+      const pending = outboxRef.current.filter((m) => m.status === 'pending' || m.status === 'failed');
+      const flushResult = await flushOutboxQueue(pending, conflictsRef.current, user.uid);
+      setOutbox(flushResult.remaining);
+      setConflicts(flushResult.conflicts);
+
+      if (flushResult.reconciledDocNumbers.length > 0) {
+        setData((prev) => ({
+          ...prev,
+          documents: prev.documents.map((d) => {
+            const match = flushResult.reconciledDocNumbers.find((r) => r.docId === d.id);
+            return match
+              ? { ...d, provisionalNumber: d.docNumber, docNumber: match.newNumber, isProvisional: false }
+              : d;
+          }),
+        }));
+      }
+
+      const [pulled, wholesalers, onlineOrders] = await Promise.all([
+        pullWorkspaceFromFirestore(
+          dataRef.current,
+          cloudRole === 'Admin',
+          cloudRole === 'Admin' || cloudRole === 'Accountant'
+        ),
+        fetchWholesalersWithCatalog().catch(() => dataRef.current.wholesalers || []),
+        fetchOnlineOrdersForUser(user.uid).catch(() => dataRef.current.onlineOrders || []),
+      ]);
+      setData({
+        ...pulled,
+        businessProfile: dataRef.current.businessProfile,
+        wholesalers,
+        onlineOrders,
+      });
+      setLastSyncedAt(new Date().toISOString());
+
+      if (flushResult.conflicts.length > conflictsRef.current.length) {
+        pushToast('warning', 'Sync paused on version conflict(s). Review in Sync Center.');
+      } else {
+        pushToast(
+          'success',
+          flushResult.syncedCount > 0
+            ? `Synced ${flushResult.syncedCount} change(s) to Cloud Firestore.`
+            : 'Workspace is up to date.'
+        );
+      }
+    } catch (err) {
+      pushToast('error', err instanceof Error ? err.message : 'Sync failed.');
+    } finally {
+      setIsSyncing(false);
+    }
+  }, [mode, user, isOnline, isSyncing, cloudRole, pushToast]);
+
+  // Auto-flush when coming back online in cloud mode
+  useEffect(() => {
+    if (mode === 'cloud' && isOnline && outbox.some((m) => m.status === 'pending') && !isSyncing) {
+      const timer = setTimeout(() => {
+        triggerSync();
+      }, 1500);
+      return () => clearTimeout(timer);
+    }
+  }, [mode, isOnline, outbox.length, isSyncing, triggerSync]);
+
+  const appendAuditLog = useCallback(
+    (action: string, entityType: string, entityId: string, summary: string) => {
+      const entry: AuditLog = {
+        id: uid('log'),
+        action,
+        entityType,
+        entityId,
+        summary,
+        actorUid,
+        actorRole: role,
+        createdAt: new Date().toISOString(),
+      };
+      setData((prev) => ({
+        ...prev,
+        auditLogs: [entry, ...prev.auditLogs].slice(0, 200),
+      }));
+      enqueueMutation('auditLogs', entry.id, 'create', entry as unknown as Record<string, unknown>);
+    },
+    [actorUid, role, enqueueMutation]
+  );
+
+  const allocateLocalDocNumber = useCallback(
+    (counterId: string, prefix: string): string => {
+      if (!isOnline && mode === 'cloud') {
+        return nextProvisionalDocNumber(prefix);
+      }
+      const existing = dataRef.current.counters.find((c) => c.id === counterId);
+      const seq = existing ? existing.nextSeq : 1;
+      const now = new Date().toISOString();
+      const updatedCounter = { id: counterId, prefix, nextSeq: seq + 1, updatedAt: now, updatedBy: actorUid };
+      setData((prev) => {
+        const has = prev.counters.some((c) => c.id === counterId);
+        return {
+          ...prev,
+          counters: has
+            ? prev.counters.map((c) => (c.id === counterId ? updatedCounter : c))
+            : [...prev.counters, updatedCounter],
+        };
+      });
+      enqueueMutation('counters', counterId, existing ? 'update' : 'create', updatedCounter);
+      const year = new Date().getFullYear();
+      return `${prefix}-${year}-${String(seq).padStart(4, '0')}`;
+    },
+    [isOnline, mode, actorUid, enqueueMutation]
+  );
+
+  const enterSandboxMode = useCallback(
+    (loadSample = true) => {
+      setMode('sandbox');
+      setSandboxRoleState('Admin');
+      if (loadSample && dataRef.current.products.length === 0 && dataRef.current.documents.length === 0) {
+        const sample = buildSampleWorkspace('local-sandbox');
+        setData(sample);
+        pushToast('success', 'Loaded sample business dataset locally in IndexedDB.');
+      }
+    },
+    [pushToast]
+  );
+
+  const signInGoogle = useCallback(async () => {
+    try {
+      await signInWithGooglePopup();
+      pushToast('success', 'Signed in with Google.');
+    } catch (err) {
+      pushToast('error', err instanceof Error ? err.message : 'Google Sign-In failed.');
+    }
+  }, [pushToast]);
+
+  const signOutWorkspace = useCallback(async () => {
+    if (mode === 'cloud') await signOutAccount();
+    setMode('unselected');
+    setUser(null);
+  }, [mode]);
+
+  const loadSampleData = useCallback(() => {
+    const sample = buildSampleWorkspace(actorUid);
+    setData(sample);
+    if (mode === 'cloud') {
+      enqueueMutation('settings', 'default', 'create', sample.settings as unknown as Record<string, unknown>);
+      sample.categories.forEach((c) => enqueueMutation('categories', c.id, 'create', c as unknown as Record<string, unknown>));
+      sample.products.forEach((p) => enqueueMutation('products', p.id, 'create', p as unknown as Record<string, unknown>));
+      sample.contacts.forEach((c) => enqueueMutation('contacts', c.id, 'create', c as unknown as Record<string, unknown>));
+      sample.accounts.forEach((a) => enqueueMutation('accounts', a.id, 'create', a as unknown as Record<string, unknown>));
+      sample.taxRates.forEach((t) => enqueueMutation('taxRates', t.id, 'create', t as unknown as Record<string, unknown>));
+      sample.documents.forEach((d) => enqueueMutation('documents', d.id, 'create', d as unknown as Record<string, unknown>));
+      sample.payments.forEach((p) => enqueueMutation('payments', p.id, 'create', p as unknown as Record<string, unknown>));
+      sample.journalEntries.forEach((j) => enqueueMutation('journalEntries', j.id, 'create', j as unknown as Record<string, unknown>));
+    }
+    pushToast('success', 'Sample business data loaded (balanced ledger verified).');
+  }, [actorUid, mode, enqueueMutation, pushToast]);
+
+  const clearWorkspaceData = useCallback(() => {
+    const empty = buildEmptyWorkspace(actorUid);
+    setData({
+      ...empty,
+      businessProfile: dataRef.current.businessProfile,
+      wholesalers: dataRef.current.wholesalers || [],
+      onlineOrders: dataRef.current.onlineOrders || [],
+    });
+    setOutbox([]);
+    setConflicts([]);
+    pushToast('info', 'Local workspace reset to empty Chart of Accounts.');
+  }, [actorUid, pushToast]);
+
+  const resolveConflict = useCallback(
+    async (conflictId: string, resolution: 'local' | 'remote') => {
+      const target = conflictsRef.current.find((c) => c.id === conflictId);
+      if (!target) return;
+
+      if (resolution === 'remote') {
+        setData((prev) => {
+          if (target.collection === 'products') {
+            return {
+              ...prev,
+              products: prev.products.map((p) =>
+                p.id === target.docId ? (target.remoteData as unknown as Product) : p
+              ),
+            };
+          }
+          if (target.collection === 'documents') {
+            return {
+              ...prev,
+              documents: prev.documents.map((d) =>
+                d.id === target.docId ? (target.remoteData as unknown as TradeDocument) : d
+              ),
+            };
+          }
+          return prev;
+        });
+        setOutbox((prev) => prev.filter((m) => m.id !== target.mutationId));
+      } else {
+        const nextVersion = Number(target.remoteData.version || 1) + 1;
+        setOutbox((prev) =>
+          prev.map((m) =>
+            m.id === target.mutationId
+              ? {
+                  ...m,
+                  status: 'pending',
+                  baseVersion: undefined,
+                  payload: { ...m.payload, version: nextVersion },
+                }
+              : m
+          )
+        );
+      }
+
+      setConflicts((prev) => prev.filter((c) => c.id !== conflictId));
+      pushToast('success', `Conflict resolved using ${resolution === 'local' ? 'local edits' : 'remote version'}.`);
+    },
+    [pushToast]
+  );
+
+  const simulateTestConflict = useCallback(() => {
+    const sampleProduct = dataRef.current.products[0];
+    if (!sampleProduct) {
+      pushToast('warning', 'Add a product first to simulate a sync conflict.');
+      return;
+    }
+    const mutId = uid('mut-cnf');
+    const localCopy = { ...sampleProduct, salePrice: round2(sampleProduct.salePrice + 5), stockQty: sampleProduct.stockQty - 2, version: sampleProduct.version + 1 };
+    const remoteCopy = { ...sampleProduct, salePrice: round2(sampleProduct.salePrice + 12), stockQty: sampleProduct.stockQty - 5, version: sampleProduct.version + 2, deviceId: 'DEV-ANDROID' };
+    setConflicts((prev) => [
+      {
+        id: uid('cnf'),
+        mutationId: mutId,
+        collection: 'products',
+        docId: sampleProduct.id,
+        label: sampleProduct.name,
+        localData: localCopy as unknown as Record<string, unknown>,
+        remoteData: remoteCopy as unknown as Record<string, unknown>,
+        detectedAt: new Date().toISOString(),
+      },
+      ...prev,
+    ]);
+    pushToast('warning', `Conflict detected on ${sampleProduct.name}. Resolve it in Sync Center.`);
+  }, [pushToast]);
+
+  const updateSettings = useCallback(
+    (next: Partial<OrgSettings>) => {
+      const updated: OrgSettings = {
+        ...dataRef.current.settings,
+        ...next,
+        updatedAt: new Date().toISOString(),
+        updatedBy: actorUid,
+      };
+      setData((prev) => ({ ...prev, settings: updated }));
+      enqueueMutation('settings', 'default', 'update', updated as unknown as Record<string, unknown>);
+      appendAuditLog('UPDATE_SETTINGS', 'settings', 'default', `Updated settings for ${updated.businessName}`);
+      pushToast('success', 'Business settings saved.');
+    },
+    [actorUid, enqueueMutation, appendAuditLog, pushToast]
+  );
+
+  const saveBusinessProfile = useCallback(
+    async (input: {
+      businessName: string;
+      email: string;
+      phone?: string;
+      address: string;
+      isOnlineWholesaler: boolean;
+      isLicensedPharmacist: boolean;
+    }): Promise<boolean> => {
+      if (!input.businessName.trim() || !input.email.trim() || !input.address.trim()) {
+        pushToast('error', 'Business name, email, and address are required.');
+        return false;
+      }
+      if (!input.isLicensedPharmacist) {
+        pushToast('error', 'Please confirm the licensed pharmacist category A/B agreement.');
+        return false;
+      }
+      if (input.isOnlineWholesaler && !(input.phone || '').trim()) {
+        pushToast('error', 'Phone number is required for online/wholesaler listings.');
+        return false;
+      }
+
+      const now = new Date().toISOString();
+      const prevProfile = dataRef.current.businessProfile;
+      const profile: BusinessProfile = {
+        uid: actorUid,
+        businessName: input.businessName.trim(),
+        email: input.email.trim(),
+        phone: (input.phone || '').trim(),
+        address: input.address.trim(),
+        isOnlineWholesaler: Boolean(input.isOnlineWholesaler),
+        isLicensedPharmacist: true,
+        agreedMedicalOnlyAt: prevProfile?.agreedMedicalOnlyAt || now,
+        updatedAt: now,
+      };
+
+      const selfWholesaler: Wholesaler = {
+        ownerUid: actorUid,
+        businessName: profile.businessName,
+        phone: profile.phone,
+        address: profile.address,
+        active: profile.isOnlineWholesaler,
+        updatedAt: now,
+      };
+
+      setData((prev) => {
+        const others = (prev.wholesalers || []).filter((w) => w.ownerUid !== actorUid);
+        return {
+          ...prev,
+          businessProfile: profile,
+          settings: {
+            ...prev.settings,
+            businessName: profile.businessName,
+            email: profile.email,
+            phone: profile.phone,
+            address: profile.address,
+            updatedAt: now,
+            updatedBy: actorUid,
+          },
+          wholesalers: profile.isOnlineWholesaler ? [selfWholesaler, ...others] : others,
+        };
+      });
+
+      if (mode === 'cloud' && isOnline && user) {
+        try {
+          await saveBusinessProfileRemote(profile);
+          if (profile.isOnlineWholesaler) {
+            const products = dataRef.current.products;
+            await Promise.all(
+              products.slice(0, 100).map((p) => syncWholesalerCatalogItem(user.uid, p, true))
+            );
+          }
+        } catch (err) {
+          pushToast('warning', err instanceof Error ? err.message : 'Saved locally; cloud profile sync pending.');
+        }
+      }
+
+      pushToast('success', 'Business registration saved.');
+      return true;
+    },
+    [actorUid, mode, isOnline, user, pushToast]
+  );
+
+  const refreshWholesalers = useCallback(async () => {
+    if (mode !== 'cloud' || !isOnline) {
+      pushToast('info', 'Showing locally stored wholesaler directory.');
+      return;
+    }
+    try {
+      const [wholesalers, onlineOrders] = await Promise.all([
+        fetchWholesalersWithCatalog(),
+        user ? fetchOnlineOrdersForUser(user.uid) : Promise.resolve(dataRef.current.onlineOrders || []),
+      ]);
+      setData((prev) => ({
+        ...prev,
+        wholesalers,
+        onlineOrders,
+      }));
+      pushToast('success', 'Wholesaler directory and orders refreshed.');
+    } catch (err) {
+      pushToast('error', err instanceof Error ? err.message : 'Unable to refresh wholesalers.');
+    }
+  }, [mode, isOnline, user, pushToast]);
+
+  const submitOnlineOrder = useCallback(
+    async (input: {
+      wholesaler: Wholesaler;
+      buyerBusinessName: string;
+      buyerPhone?: string;
+      buyerAddress?: string;
+      notes?: string;
+      items: OnlineOrderItem[];
+    }): Promise<OnlineOrder | null> => {
+      if (input.items.length === 0) {
+        pushToast('error', 'Enter a quantity for at least one product.');
+        return null;
+      }
+      const totalAmount = round2(input.items.reduce((s, item) => s + item.lineTotal, 0));
+      const now = new Date().toISOString();
+      const orderNumber = `ORD-${new Date().getFullYear()}-${String(Date.now()).slice(-5)}`;
+      const order: OnlineOrder = {
+        id: uid('ord'),
+        orderNumber,
+        buyerUid: actorUid,
+        buyerBusinessName: input.buyerBusinessName.trim(),
+        buyerPhone: (input.buyerPhone || '').trim(),
+        buyerAddress: (input.buyerAddress || '').trim(),
+        wholesalerUid: input.wholesaler.ownerUid,
+        wholesalerName: input.wholesaler.businessName,
+        wholesalerPhone: input.wholesaler.phone || '',
+        wholesalerAddress: input.wholesaler.address || '',
+        items: input.items,
+        totalAmount,
+        status: 'pending',
+        notes: (input.notes || '').trim(),
+        createdAt: now,
+        updatedAt: now,
+      };
+
+      setData((prev) => ({
+        ...prev,
+        onlineOrders: [order, ...(prev.onlineOrders || [])],
+      }));
+
+      if (mode === 'cloud' && isOnline && user) {
+        try {
+          await createOnlineOrderRemote(order);
+        } catch (err) {
+          pushToast('warning', err instanceof Error ? err.message : 'Order saved locally; cloud delivery failed.');
+          return order;
+        }
+      }
+
+      pushToast('success', `Online order ${order.orderNumber} placed with ${order.wholesalerName}.`);
+      return order;
+    },
+    [actorUid, mode, isOnline, user, pushToast]
+  );
+
+  const updateOnlineOrderStatus = useCallback(
+    async (orderId: string, status: OnlineOrderStatus) => {
+      const now = new Date().toISOString();
+      setData((prev) => ({
+        ...prev,
+        onlineOrders: (prev.onlineOrders || []).map((o) =>
+          o.id === orderId ? { ...o, status, updatedAt: now } : o
+        ),
+      }));
+      if (mode === 'cloud' && isOnline && user) {
+        try {
+          await updateOnlineOrderStatusRemote(orderId, status);
+        } catch (err) {
+          pushToast('error', err instanceof Error ? err.message : 'Failed to update order status in cloud.');
+          return;
+        }
+      }
+      pushToast('success', `Order status updated to ${status}.`);
+    },
+    [mode, isOnline, user, pushToast]
+  );
+
+  const saveTaxRate = useCallback(
+    (rate: Omit<TaxRate, 'updatedAt' | 'updatedBy'>) => {
+      const exists = dataRef.current.taxRates.some((t) => t.id === rate.id);
+      const record: TaxRate = { ...rate, updatedAt: new Date().toISOString(), updatedBy: actorUid };
+      setData((prev) => {
+        const mapped = prev.taxRates.map((t) => (rate.isDefault && t.id !== rate.id ? { ...t, isDefault: false } : t));
+        return {
+          ...prev,
+          taxRates: exists ? mapped.map((t) => (t.id === rate.id ? record : t)) : [...mapped, record],
+        };
+      });
+      enqueueMutation('taxRates', record.id, exists ? 'update' : 'create', record as unknown as Record<string, unknown>);
+      pushToast('success', `Saved tax rate ${record.name} (${record.rate}%).`);
+    },
+    [actorUid, enqueueMutation, pushToast]
+  );
+
+  const saveCategory = useCallback(
+    (cat: Omit<ProductCategory, 'updatedAt' | 'updatedBy'>) => {
+      const exists = dataRef.current.categories.some((c) => c.id === cat.id);
+      const record: ProductCategory = { ...cat, updatedAt: new Date().toISOString(), updatedBy: actorUid };
+      setData((prev) => ({
+        ...prev,
+        categories: exists ? prev.categories.map((c) => (c.id === cat.id ? record : c)) : [...prev.categories, record],
+      }));
+      enqueueMutation('categories', record.id, exists ? 'update' : 'create', record as unknown as Record<string, unknown>);
+      pushToast('success', `Saved category ${record.name}.`);
+    },
+    [actorUid, enqueueMutation, pushToast]
+  );
+
+  const saveProduct = useCallback(
+    (input: Omit<Product, 'id' | 'sku' | 'unit' | 'version' | 'updatedAt' | 'updatedBy' | 'deviceId'> & { id?: string; sku?: string; unit?: string }) => {
+      const id = input.id || uid('prod');
+      const existing = dataRef.current.products.find((p) => p.id === id);
+      const category = dataRef.current.categories.find((c) => c.id === input.categoryId);
+      const record: Product = {
+        ...input,
+        id,
+        sku: input.sku?.trim() || existing?.sku || 'ITEM',
+        unit: input.unit?.trim() || existing?.unit || 'pcs',
+        categoryName: category?.name || input.categoryName || '',
+        version: existing ? existing.version + 1 : 1,
+        deviceId: getDeviceId(),
+        updatedAt: new Date().toISOString(),
+        updatedBy: actorUid,
+      };
+      setData((prev) => ({
+        ...prev,
+        products: existing ? prev.products.map((p) => (p.id === id ? record : p)) : [record, ...prev.products],
+      }));
+      enqueueMutation('products', record.id, existing ? 'update' : 'create', record as unknown as Record<string, unknown>, existing?.version);
+      if (mode === 'cloud' && isOnline && user && dataRef.current.businessProfile?.isOnlineWholesaler) {
+        syncWholesalerCatalogItem(user.uid, record, true).catch(() => {});
+      }
+      appendAuditLog(existing ? 'UPDATE_PRODUCT' : 'CREATE_PRODUCT', 'product', record.id, `${existing ? 'Updated' : 'Created'} ${record.name}`);
+      pushToast('success', `${existing ? 'Updated' : 'Added'} product ${record.name}.`);
+    },
+    [actorUid, mode, isOnline, user, enqueueMutation, appendAuditLog, pushToast]
+  );
+
+  const adjustStock = useCallback(
+    (productId: string, quantityDelta: number, reason: string, reference = '') => {
+      const prod = dataRef.current.products.find((p) => p.id === productId);
+      if (!prod) return;
+      const newQty = round2(prod.stockQty + quantityDelta);
+      const now = new Date().toISOString();
+      const updatedProd: Product = {
+        ...prod,
+        stockQty: newQty,
+        version: prod.version + 1,
+        deviceId: getDeviceId(),
+        updatedAt: now,
+        updatedBy: actorUid,
+      };
+      const adj: StockAdjustment = {
+        id: uid('adj'),
+        productId: prod.id,
+        productSku: prod.sku,
+        productName: prod.name,
+        quantityDelta,
+        previousQty: prod.stockQty,
+        newQty,
+        reason,
+        reference,
+        createdAt: now,
+        createdBy: actorUid,
+      };
+      const jeNum = allocateLocalDocNumber('journal', 'JE');
+      const je = buildJournalForStockAdjustment(prod, quantityDelta, reason, dataRef.current.accounts, jeNum, actorUid, adj.id);
+
+      setData((prev) => ({
+        ...prev,
+        products: prev.products.map((p) => (p.id === prod.id ? updatedProd : p)),
+        stockAdjustments: [adj, ...prev.stockAdjustments],
+        journalEntries: je ? [je, ...prev.journalEntries] : prev.journalEntries,
+      }));
+      enqueueMutation('products', prod.id, 'update', { stockQty: newQty, version: updatedProd.version, deviceId: updatedProd.deviceId, updatedAt: now, updatedBy: actorUid }, prod.version);
+      if (mode === 'cloud' && isOnline && user && dataRef.current.businessProfile?.isOnlineWholesaler) {
+        syncWholesalerCatalogItem(user.uid, updatedProd, true).catch(() => {});
+      }
+      enqueueMutation('stockAdjustments', adj.id, 'create', adj as unknown as Record<string, unknown>);
+      if (je) enqueueMutation('journalEntries', je.id, 'create', je as unknown as Record<string, unknown>);
+      appendAuditLog('STOCK_ADJUST', 'product', prod.id, `Adjusted ${prod.name} by ${quantityDelta >= 0 ? '+' : ''}${quantityDelta} (${reason})`);
+      pushToast('success', `Stock updated: ${prod.name} now at ${newQty}.`);
+    },
+    [actorUid, mode, isOnline, user, allocateLocalDocNumber, enqueueMutation, appendAuditLog, pushToast]
+  );
+
+  const saveContact = useCallback(
+    (input: Omit<Contact, 'id' | 'version' | 'updatedAt' | 'updatedBy' | 'deviceId'> & { id?: string }) => {
+      const id = input.id || uid('cnt');
+      const existing = dataRef.current.contacts.find((c) => c.id === id);
+      const record: Contact = {
+        ...input,
+        id,
+        version: existing ? existing.version + 1 : 1,
+        deviceId: getDeviceId(),
+        updatedAt: new Date().toISOString(),
+        updatedBy: actorUid,
+      };
+      setData((prev) => ({
+        ...prev,
+        contacts: existing ? prev.contacts.map((c) => (c.id === id ? record : c)) : [record, ...prev.contacts],
+      }));
+      enqueueMutation('contacts', record.id, existing ? 'update' : 'create', record as unknown as Record<string, unknown>, existing?.version);
+      pushToast('success', `Saved ${record.type} ${record.name}.`);
+    },
+    [actorUid, enqueueMutation, pushToast]
+  );
+
+  const createTradeDocument = useCallback(
+    (
+      input: Omit<TradeDocument, 'id' | 'docNumber' | 'isProvisional' | 'version' | 'createdAt' | 'updatedAt' | 'createdBy' | 'deviceId'>,
+      initialPayment?: { amount: number; method: PaymentMethod; accountId: string; reference?: string }
+    ): TradeDocument | null => {
+      const prefix = getDocPrefix(
+        input.docType,
+        dataRef.current.settings.invoicePrefix,
+        dataRef.current.settings.quotePrefix,
+        dataRef.current.settings.billPrefix
+      );
+      const isProvisional = !isOnline && mode === 'cloud';
+      const docNumber = allocateLocalDocNumber(input.docType, prefix);
+      const now = new Date().toISOString();
+
+      const validInitAmt =
+        input.docType !== 'quotation' && initialPayment && initialPayment.amount > 0
+          ? round2(Math.min(initialPayment.amount, input.totalAmount))
+          : 0;
+      const resolvedStatus =
+        input.docType === 'quotation'
+          ? input.status
+          : validInitAmt >= input.totalAmount - 0.01 && input.totalAmount > 0
+          ? 'paid'
+          : validInitAmt > 0
+          ? 'partial'
+          : input.status;
+
+      const docRecord: TradeDocument = {
+        ...input,
+        taxInclusive: false,
+        taxTotal: 0,
+        amountPaid: validInitAmt,
+        status: resolvedStatus,
+        id: uid('doc'),
+        docNumber,
+        isProvisional,
+        version: 1,
+        deviceId: getDeviceId(),
+        createdAt: now,
+        updatedAt: now,
+        createdBy: actorUid,
+      };
+
+      const jeNum = docRecord.docType !== 'quotation' ? allocateLocalDocNumber('journal', 'JE') : '';
+      const je =
+        docRecord.docType !== 'quotation'
+          ? buildJournalForDocument(docRecord, dataRef.current.accounts, dataRef.current.products, jeNum, actorUid)
+          : null;
+
+      let initPaymentRecord: Payment | null = null;
+      let initPaymentJe: JournalEntry | null = null;
+      if (validInitAmt > 0 && initialPayment) {
+        initPaymentRecord = {
+          id: uid('pay'),
+          paymentType: docRecord.docType === 'bill' || docRecord.docType === 'purchase_return' ? 'paid' : 'received',
+          docId: docRecord.id,
+          docNumber: docRecord.docNumber,
+          contactId: docRecord.contactId,
+          contactName: docRecord.contactName,
+          amount: validInitAmt,
+          method: initialPayment.method,
+          reference: initialPayment.reference || (input.paymentTerms === 'cash' ? 'Cash payment' : 'Partial payment'),
+          paymentDate: docRecord.issueDate,
+          accountId: initialPayment.accountId,
+          notes: '',
+          createdAt: now,
+          createdBy: actorUid,
+        };
+        const payJeNum = allocateLocalDocNumber('journal', 'JE');
+        initPaymentJe = buildJournalForPayment(initPaymentRecord, dataRef.current.accounts, payJeNum, actorUid);
+      }
+
+      // Calculate inventory movements
+      const stockDeltaByProduct = new Map<string, number>();
+      if (docRecord.docType !== 'quotation') {
+        const sign = docRecord.docType === 'invoice' || docRecord.docType === 'purchase_return' ? -1 : 1;
+        for (const li of docRecord.lineItems) {
+          if (!li.productId) continue;
+          stockDeltaByProduct.set(li.productId, (stockDeltaByProduct.get(li.productId) || 0) + sign * li.quantity);
+        }
+      }
+
+      const newAdjustments: StockAdjustment[] = [];
+      const updatedProducts = dataRef.current.products.map((prod) => {
+        if (!prod.trackInventory) return prod;
+        const delta = stockDeltaByProduct.get(prod.id);
+        if (!delta) return prod;
+        const newQty = round2(prod.stockQty + delta);
+        const adj: StockAdjustment = {
+          id: uid('adj'),
+          productId: prod.id,
+          productSku: prod.sku,
+          productName: prod.name,
+          quantityDelta: delta,
+          previousQty: prod.stockQty,
+          newQty,
+          reason: `${docRecord.docType.replace('_', ' ')} ${docRecord.docNumber}`,
+          reference: docRecord.docNumber,
+          createdAt: now,
+          createdBy: actorUid,
+        };
+        newAdjustments.push(adj);
+        return { ...prod, stockQty: newQty, version: prod.version + 1, deviceId: getDeviceId(), updatedAt: now, updatedBy: actorUid };
+      });
+
+      const newJournalEntries = [initPaymentJe, je].filter((entry): entry is JournalEntry => Boolean(entry));
+
+      setData((prev) => ({
+        ...prev,
+        documents: [docRecord, ...prev.documents],
+        payments: initPaymentRecord ? [initPaymentRecord, ...prev.payments] : prev.payments,
+        products: updatedProducts,
+        stockAdjustments: [...newAdjustments, ...prev.stockAdjustments],
+        journalEntries: newJournalEntries.length > 0 ? [...newJournalEntries, ...prev.journalEntries] : prev.journalEntries,
+      }));
+
+      enqueueMutation('documents', docRecord.id, 'create', docRecord as unknown as Record<string, unknown>);
+      if (je) enqueueMutation('journalEntries', je.id, 'create', je as unknown as Record<string, unknown>);
+      if (initPaymentRecord) enqueueMutation('payments', initPaymentRecord.id, 'create', initPaymentRecord as unknown as Record<string, unknown>);
+      if (initPaymentJe) enqueueMutation('journalEntries', initPaymentJe.id, 'create', initPaymentJe as unknown as Record<string, unknown>);
+      newAdjustments.forEach((adj) => {
+        const p = updatedProducts.find((item) => item.id === adj.productId);
+        if (p) {
+          enqueueMutation('products', p.id, 'update', { stockQty: p.stockQty, version: p.version, deviceId: p.deviceId, updatedAt: now, updatedBy: actorUid }, p.version - 1);
+          if (mode === 'cloud' && isOnline && user && dataRef.current.businessProfile?.isOnlineWholesaler) {
+            syncWholesalerCatalogItem(user.uid, p, true).catch(() => {});
+          }
+        }
+        enqueueMutation('stockAdjustments', adj.id, 'create', adj as unknown as Record<string, unknown>);
+      });
+
+      appendAuditLog('CREATE_DOCUMENT', docRecord.docType, docRecord.id, `Created ${docRecord.docNumber} for ${docRecord.contactName} (${docRecord.totalAmount.toFixed(2)})`);
+      pushToast(
+        isProvisional ? 'warning' : 'success',
+        isProvisional
+          ? `Saved offline with provisional number ${docNumber}. Will reconcile on sync.`
+          : `Created ${docNumber} and posted balanced ledger entry.`
+      );
+      return docRecord;
+    },
+    [isOnline, mode, user, actorUid, allocateLocalDocNumber, enqueueMutation, appendAuditLog, pushToast]
+  );
+
+  const convertQuotationToInvoice = useCallback(
+    (quoteId: string): TradeDocument | null => {
+      const qt = dataRef.current.documents.find((d) => d.id === quoteId && d.docType === 'quotation');
+      if (!qt) return null;
+      const invoice = createTradeDocument({
+        docType: 'invoice',
+        status: 'sent',
+        contactId: qt.contactId,
+        contactName: qt.contactName,
+        contactPhone: qt.contactPhone,
+        issueDate: todayIso(),
+        dueDate: qt.dueDate >= todayIso() ? qt.dueDate : todayIso(),
+        taxInclusive: false,
+        subtotal: qt.subtotal,
+        taxTotal: 0,
+        discountTotal: qt.discountTotal,
+        totalAmount: qt.totalAmount,
+        totalProfit: qt.totalProfit,
+        amountPaid: 0,
+        notes: `Converted from ${qt.docNumber}. ${qt.notes || ''}`.trim(),
+        lineItems: qt.lineItems,
+        linkedDocId: qt.id,
+      });
+      if (invoice) {
+        setData((prev) => ({
+          ...prev,
+          documents: prev.documents.map((d) =>
+            d.id === qt.id ? { ...d, status: 'converted', linkedDocId: invoice.id, version: d.version + 1 } : d
+          ),
+        }));
+      }
+      return invoice;
+    },
+    [createTradeDocument]
+  );
+
+  const voidTradeDocument = useCallback(
+    (docId: string) => {
+      const target = dataRef.current.documents.find((d) => d.id === docId);
+      if (!target || target.status === 'void') return;
+      const now = new Date().toISOString();
+      setData((prev) => ({
+        ...prev,
+        documents: prev.documents.map((d) =>
+          d.id === docId ? { ...d, status: 'void', version: d.version + 1, updatedAt: now } : d
+        ),
+        journalEntries: prev.journalEntries.map((je) =>
+          je.referenceId === docId ? { ...je, status: 'void' } : je
+        ),
+      }));
+      enqueueMutation('documents', docId, 'update', { status: 'void', version: target.version + 1, updatedAt: now }, target.version);
+      appendAuditLog('VOID_DOCUMENT', target.docType, docId, `Voided ${target.docNumber}`);
+      pushToast('info', `${target.docNumber} marked void and linked journal reversed.`);
+    },
+    [enqueueMutation, appendAuditLog, pushToast]
+  );
+
+  const recordPayment = useCallback(
+    (input: {
+      docId: string;
+      amount: number;
+      method: PaymentMethod;
+      paymentDate: string;
+      accountId: string;
+      reference?: string;
+      notes?: string;
+    }) => {
+      const target = dataRef.current.documents.find((d) => d.id === input.docId);
+      if (!target) return;
+      const remaining = round2(target.totalAmount - target.amountPaid);
+      const amt = round2(Math.min(Math.max(0, input.amount), remaining > 0 ? remaining : input.amount));
+      if (amt <= 0) return;
+
+      const now = new Date().toISOString();
+      const payment: Payment = {
+        id: uid('pay'),
+        paymentType: target.docType === 'bill' ? 'paid' : 'received',
+        docId: target.id,
+        docNumber: target.docNumber,
+        contactId: target.contactId,
+        contactName: target.contactName,
+        amount: amt,
+        method: input.method,
+        reference: input.reference || '',
+        paymentDate: input.paymentDate,
+        accountId: input.accountId,
+        notes: input.notes || '',
+        createdAt: now,
+        createdBy: actorUid,
+      };
+      const newPaid = round2(target.amountPaid + amt);
+      const newStatus = newPaid >= target.totalAmount - 0.01 ? 'paid' : 'partial';
+      const jeNum = allocateLocalDocNumber('journal', 'JE');
+      const je = buildJournalForPayment(payment, dataRef.current.accounts, jeNum, actorUid);
+
+      setData((prev) => ({
+        ...prev,
+        payments: [payment, ...prev.payments],
+        documents: prev.documents.map((d) =>
+          d.id === target.id ? { ...d, amountPaid: newPaid, status: newStatus, version: d.version + 1, updatedAt: now } : d
+        ),
+        journalEntries: je ? [je, ...prev.journalEntries] : prev.journalEntries,
+      }));
+      enqueueMutation('payments', payment.id, 'create', payment as unknown as Record<string, unknown>);
+      enqueueMutation('documents', target.id, 'update', { amountPaid: newPaid, status: newStatus, version: target.version + 1, updatedAt: now }, target.version);
+      if (je) enqueueMutation('journalEntries', je.id, 'create', je as unknown as Record<string, unknown>);
+      appendAuditLog('RECORD_PAYMENT', 'payment', payment.id, `Recorded ${amt.toFixed(2)} ${payment.paymentType} for ${target.docNumber}`);
+      pushToast('success', `Payment of ${amt.toFixed(2)} applied to ${target.docNumber}.`);
+    },
+    [actorUid, allocateLocalDocNumber, enqueueMutation, appendAuditLog, pushToast]
+  );
+
+  const saveAccount = useCallback(
+    (acc: Omit<Account, 'updatedAt' | 'updatedBy'>) => {
+      const exists = dataRef.current.accounts.some((a) => a.id === acc.id);
+      const record: Account = { ...acc, updatedAt: new Date().toISOString(), updatedBy: actorUid };
+      setData((prev) => ({
+        ...prev,
+        accounts: exists
+          ? prev.accounts.map((a) => (a.id === acc.id ? record : a))
+          : [...prev.accounts, record].sort((a, b) => a.code.localeCompare(b.code)),
+      }));
+      enqueueMutation('accounts', record.id, exists ? 'update' : 'create', record as unknown as Record<string, unknown>);
+      pushToast('success', `Saved account ${record.code} · ${record.name}.`);
+    },
+    [actorUid, enqueueMutation, pushToast]
+  );
+
+  const postManualJournal = useCallback(
+    (entry: {
+      entryDate: string;
+      description: string;
+      lines: Array<{ accountId: string; debit: number; credit: number; memo?: string }>;
+    }): boolean => {
+      const cleaned = entry.lines
+        .map((l) => {
+          const acc = dataRef.current.accounts.find((a) => a.id === l.accountId);
+          if (!acc) return null;
+          return {
+            accountId: acc.id,
+            accountCode: acc.code,
+            accountName: acc.name,
+            debit: round2(Number(l.debit) || 0),
+            credit: round2(Number(l.credit) || 0),
+            memo: l.memo,
+          };
+        })
+        .filter((l): l is NonNullable<typeof l> => Boolean(l && (l.debit > 0 || l.credit > 0)));
+
+      if (cleaned.length < 2) {
+        pushToast('error', 'A journal entry requires at least 2 non-zero lines.');
+        return false;
+      }
+      const totalDebit = round2(cleaned.reduce((s, l) => s + l.debit, 0));
+      const totalCredit = round2(cleaned.reduce((s, l) => s + l.credit, 0));
+      if (Math.abs(totalDebit - totalCredit) > 0.01) {
+        pushToast('error', `Unbalanced entry: Debits (${totalDebit.toFixed(2)}) must equal Credits (${totalCredit.toFixed(2)}).`);
+        return false;
+      }
+
+      const jeNum = allocateLocalDocNumber('journal', 'JE');
+      const je: JournalEntry = {
+        id: uid('je'),
+        entryNumber: jeNum,
+        entryDate: entry.entryDate,
+        description: entry.description,
+        referenceType: 'manual',
+        status: 'posted',
+        totalDebit,
+        totalCredit,
+        lines: cleaned,
+        createdAt: new Date().toISOString(),
+        createdBy: actorUid,
+      };
+      setData((prev) => ({ ...prev, journalEntries: [je, ...prev.journalEntries] }));
+      enqueueMutation('journalEntries', je.id, 'create', je as unknown as Record<string, unknown>);
+      appendAuditLog('POST_JOURNAL', 'journalEntry', je.id, `Posted manual journal ${je.entryNumber} (${totalDebit.toFixed(2)})`);
+      pushToast('success', `Posted balanced journal entry ${je.entryNumber}.`);
+      return true;
+    },
+    [actorUid, allocateLocalDocNumber, enqueueMutation, appendAuditLog, pushToast]
+  );
+
+  const voidJournalEntry = useCallback(
+    (entryId: string) => {
+      setData((prev) => ({
+        ...prev,
+        journalEntries: prev.journalEntries.map((je) => (je.id === entryId ? { ...je, status: 'void' } : je)),
+      }));
+      enqueueMutation('journalEntries', entryId, 'update', { status: 'void' });
+      pushToast('info', 'Journal entry voided.');
+    },
+    [enqueueMutation, pushToast]
+  );
+
+  const updateMemberRole = useCallback(
+    async (targetUid: string, nextRole: UserRole, active: boolean) => {
+      if (mode !== 'cloud') return;
+      try {
+        await setDoc(
+          doc(db, 'members', targetUid),
+          { role: nextRole, active, updatedAt: serverTimestamp() },
+          { merge: true }
+        );
+        setData((prev) => ({
+          ...prev,
+          members: prev.members.map((m) => (m.uid === targetUid ? { ...m, role: nextRole, active } : m)),
+        }));
+        pushToast('success', `Updated member role to ${nextRole}.`);
+      } catch (err) {
+        pushToast('error', err instanceof Error ? err.message : 'Unable to update member role.');
+      }
+    },
+    [mode, pushToast]
+  );
+
+  const value: LedgerContextValue = {
+    mode,
+    authReady,
+    user,
+    actorUid,
+    role,
+    permissions,
+    data,
+    isOnline,
+    simulatedOffline,
+    isSyncing,
+    outbox,
+    conflicts,
+    lastSyncedAt,
+    toasts,
+    dismissToast,
+    setSimulatedOffline,
+    enterSandboxMode,
+    signInGoogle,
+    signOutWorkspace,
+    setSandboxRole: setSandboxRoleState,
+    loadSampleData,
+    clearWorkspaceData,
+    triggerSync,
+    resolveConflict,
+    simulateTestConflict,
+    updateSettings,
+    saveBusinessProfile,
+    refreshWholesalers,
+    submitOnlineOrder,
+    updateOnlineOrderStatus,
+    saveTaxRate,
+    saveCategory,
+    saveProduct,
+    adjustStock,
+    saveContact,
+    createTradeDocument,
+    convertQuotationToInvoice,
+    voidTradeDocument,
+    recordPayment,
+    saveAccount,
+    postManualJournal,
+    voidJournalEntry,
+    updateMemberRole,
+  };
+
+  return <LedgerContext.Provider value={value}>{children}</LedgerContext.Provider>;
+}
+
+export function useLedger() {
+  const ctx = useContext(LedgerContext);
+  if (!ctx) throw new Error('useLedger must be used within LedgerProvider');
+  return ctx;
+}

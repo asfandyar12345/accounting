@@ -1,0 +1,348 @@
+{
+  "entities": {
+    "OrgMember": {
+      "title": "OrgMember",
+      "description": "Authenticated workspace member with RBAC role assignment and isolated contact email.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "email": { "type": "string", "format": "email", "minLength": 3, "maxLength": 180 },
+        "displayName": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "role": { "type": "string", "enum": ["Admin", "Accountant", "Salesperson", "Viewer"] },
+        "active": { "type": "boolean" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "email", "displayName", "role", "active", "updatedAt"]
+    },
+    "OrgSettings": {
+      "title": "OrgSettings",
+      "description": "Company configuration, currency, tax defaults, and document prefixes.",
+      "type": "object",
+      "properties": {
+        "businessName": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "address": { "type": "string", "maxLength": 300 },
+        "phone": { "type": "string", "maxLength": 40 },
+        "email": { "type": "string", "maxLength": 160 },
+        "taxId": { "type": "string", "maxLength": 64 },
+        "currency": { "type": "string", "minLength": 3, "maxLength": 6, "pattern": "^[A-Z]{3}$" },
+        "defaultTaxInclusive": { "type": "boolean" },
+        "invoicePrefix": { "type": "string", "minLength": 1, "maxLength": 16 },
+        "quotePrefix": { "type": "string", "minLength": 1, "maxLength": 16 },
+        "billPrefix": { "type": "string", "minLength": 1, "maxLength": 16 },
+        "fiscalYearStart": { "type": "string", "maxLength": 10 },
+        "updatedAt": { "type": "string", "format": "date-time" },
+        "updatedBy": { "type": "string", "minLength": 1, "maxLength": 128 }
+      },
+      "required": ["businessName", "currency", "defaultTaxInclusive", "invoicePrefix", "quotePrefix", "billPrefix", "updatedAt", "updatedBy"]
+    },
+    "Counter": {
+      "title": "Counter",
+      "description": "Atomic sequential document number generator.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 64, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "prefix": { "type": "string", "minLength": 1, "maxLength": 20 },
+        "nextSeq": { "type": "integer" },
+        "updatedAt": { "type": "string", "format": "date-time" },
+        "updatedBy": { "type": "string", "minLength": 1, "maxLength": 128 }
+      },
+      "required": ["id", "prefix", "nextSeq", "updatedAt", "updatedBy"]
+    },
+    "TaxRate": {
+      "title": "TaxRate",
+      "description": "Configurable tax rate for sales and purchase documents.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "name": { "type": "string", "minLength": 1, "maxLength": 60 },
+        "rate": { "type": "number" },
+        "isDefault": { "type": "boolean" },
+        "active": { "type": "boolean" },
+        "updatedAt": { "type": "string", "format": "date-time" },
+        "updatedBy": { "type": "string", "minLength": 1, "maxLength": 128 }
+      },
+      "required": ["id", "name", "rate", "isDefault", "active", "updatedAt", "updatedBy"]
+    },
+    "ProductCategory": {
+      "title": "ProductCategory",
+      "description": "Inventory product category.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "name": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "description": { "type": "string", "maxLength": 240 },
+        "updatedAt": { "type": "string", "format": "date-time" },
+        "updatedBy": { "type": "string", "minLength": 1, "maxLength": 128 }
+      },
+      "required": ["id", "name", "updatedAt", "updatedBy"]
+    },
+    "Product": {
+      "title": "Product",
+      "description": "Inventory SKU with pricing, stock levels, reorder threshold, and sync version.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "sku": { "type": "string", "minLength": 1, "maxLength": 48 },
+        "name": { "type": "string", "minLength": 1, "maxLength": 140 },
+        "categoryId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "categoryName": { "type": "string", "maxLength": 80 },
+        "unit": { "type": "string", "minLength": 1, "maxLength": 20 },
+        "costPrice": { "type": "number" },
+        "salePrice": { "type": "number" },
+        "discountPercent": { "type": "number" },
+        "taxRateId": { "type": "string", "maxLength": 128 },
+        "stockQty": { "type": "number" },
+        "reorderLevel": { "type": "number" },
+        "trackInventory": { "type": "boolean" },
+        "version": { "type": "integer" },
+        "deviceId": { "type": "string", "maxLength": 64 },
+        "updatedAt": { "type": "string", "format": "date-time" },
+        "updatedBy": { "type": "string", "minLength": 1, "maxLength": 128 }
+      },
+      "required": ["id", "sku", "name", "categoryId", "unit", "costPrice", "salePrice", "stockQty", "reorderLevel", "trackInventory", "version", "updatedAt", "updatedBy"]
+    },
+    "StockAdjustment": {
+      "title": "StockAdjustment",
+      "description": "Immutable stock movement or manual inventory adjustment record.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "productId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "productSku": { "type": "string", "maxLength": 48 },
+        "productName": { "type": "string", "maxLength": 140 },
+        "quantityDelta": { "type": "number" },
+        "previousQty": { "type": "number" },
+        "newQty": { "type": "number" },
+        "reason": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "reference": { "type": "string", "maxLength": 120 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "createdBy": { "type": "string", "minLength": 1, "maxLength": 128 }
+      },
+      "required": ["id", "productId", "quantityDelta", "previousQty", "newQty", "reason", "createdAt", "createdBy"]
+    },
+    "Contact": {
+      "title": "Contact",
+      "description": "Customer or supplier directory record.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "type": { "type": "string", "enum": ["customer", "supplier", "both"] },
+        "name": { "type": "string", "minLength": 1, "maxLength": 140 },
+        "contactPerson": { "type": "string", "maxLength": 100 },
+        "email": { "type": "string", "maxLength": 180 },
+        "phone": { "type": "string", "maxLength": 40 },
+        "address": { "type": "string", "maxLength": 300 },
+        "taxNumber": { "type": "string", "maxLength": 64 },
+        "openingBalance": { "type": "number" },
+        "active": { "type": "boolean" },
+        "version": { "type": "integer" },
+        "deviceId": { "type": "string", "maxLength": 64 },
+        "updatedAt": { "type": "string", "format": "date-time" },
+        "updatedBy": { "type": "string", "minLength": 1, "maxLength": 128 }
+      },
+      "required": ["id", "type", "name", "openingBalance", "active", "version", "updatedAt", "updatedBy"]
+    },
+    "TradeDocument": {
+      "title": "TradeDocument",
+      "description": "Quotation, Invoice, Bill, Sales Return, or Purchase Return with bounded line items.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "docType": { "type": "string", "enum": ["quotation", "invoice", "bill", "sales_return", "purchase_return"] },
+        "docNumber": { "type": "string", "minLength": 1, "maxLength": 48 },
+        "provisionalNumber": { "type": "string", "maxLength": 48 },
+        "isProvisional": { "type": "boolean" },
+        "status": { "type": "string", "enum": ["draft", "sent", "partial", "paid", "void", "converted"] },
+        "contactId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "contactName": { "type": "string", "minLength": 1, "maxLength": 140 },
+        "contactPhone": { "type": "string", "maxLength": 40 },
+        "issueDate": { "type": "string", "maxLength": 12 },
+        "dueDate": { "type": "string", "maxLength": 12 },
+        "taxInclusive": { "type": "boolean" },
+        "subtotal": { "type": "number" },
+        "taxTotal": { "type": "number" },
+        "discountTotal": { "type": "number" },
+        "totalAmount": { "type": "number" },
+        "amountPaid": { "type": "number" },
+        "paymentTerms": { "type": "string", "enum": ["cash", "partial", "unpaid"] },
+        "totalProfit": { "type": "number" },
+        "notes": { "type": "string", "maxLength": 600 },
+        "lineItems": { "type": "array" },
+        "linkedDocId": { "type": "string", "maxLength": 128 },
+        "version": { "type": "integer" },
+        "deviceId": { "type": "string", "maxLength": 64 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" },
+        "createdBy": { "type": "string", "minLength": 1, "maxLength": 128 }
+      },
+      "required": ["id", "docType", "docNumber", "isProvisional", "status", "contactId", "contactName", "issueDate", "dueDate", "taxInclusive", "subtotal", "taxTotal", "discountTotal", "totalAmount", "amountPaid", "lineItems", "version", "createdAt", "updatedAt", "createdBy"]
+    },
+    "Payment": {
+      "title": "Payment",
+      "description": "Customer receipt or supplier payment linked to a trade document.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "paymentType": { "type": "string", "enum": ["received", "paid"] },
+        "docId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "docNumber": { "type": "string", "minLength": 1, "maxLength": 48 },
+        "contactId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "contactName": { "type": "string", "minLength": 1, "maxLength": 140 },
+        "amount": { "type": "number" },
+        "method": { "type": "string", "enum": ["cash", "bank", "card", "transfer"] },
+        "reference": { "type": "string", "maxLength": 80 },
+        "paymentDate": { "type": "string", "maxLength": 12 },
+        "accountId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "notes": { "type": "string", "maxLength": 300 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "createdBy": { "type": "string", "minLength": 1, "maxLength": 128 }
+      },
+      "required": ["id", "paymentType", "docId", "docNumber", "contactId", "contactName", "amount", "method", "paymentDate", "accountId", "createdAt", "createdBy"]
+    },
+    "Account": {
+      "title": "Account",
+      "description": "Chart of Accounts node for double-entry bookkeeping.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "code": { "type": "string", "minLength": 2, "maxLength": 20 },
+        "name": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "type": { "type": "string", "enum": ["asset", "liability", "equity", "revenue", "expense"] },
+        "subType": { "type": "string", "minLength": 1, "maxLength": 60 },
+        "isSystem": { "type": "boolean" },
+        "active": { "type": "boolean" },
+        "openingBalance": { "type": "number" },
+        "updatedAt": { "type": "string", "format": "date-time" },
+        "updatedBy": { "type": "string", "minLength": 1, "maxLength": 128 }
+      },
+      "required": ["id", "code", "name", "type", "subType", "isSystem", "active", "openingBalance", "updatedAt", "updatedBy"]
+    },
+    "JournalEntry": {
+      "title": "JournalEntry",
+      "description": "Balanced double-entry journal entry with totalDebit equal to totalCredit.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "entryNumber": { "type": "string", "minLength": 1, "maxLength": 48 },
+        "entryDate": { "type": "string", "maxLength": 12 },
+        "description": { "type": "string", "minLength": 1, "maxLength": 280 },
+        "referenceType": { "type": "string", "enum": ["manual", "invoice", "bill", "payment", "sales_return", "purchase_return", "adjustment", "opening"] },
+        "referenceId": { "type": "string", "maxLength": 128 },
+        "status": { "type": "string", "enum": ["posted", "void"] },
+        "totalDebit": { "type": "number" },
+        "totalCredit": { "type": "number" },
+        "lines": { "type": "array" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "createdBy": { "type": "string", "minLength": 1, "maxLength": 128 }
+      },
+      "required": ["id", "entryNumber", "entryDate", "description", "referenceType", "status", "totalDebit", "totalCredit", "lines", "createdAt", "createdBy"]
+    },
+    "AuditLog": {
+      "title": "AuditLog",
+      "description": "Immutable activity audit trail for compliance.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "action": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "entityType": { "type": "string", "minLength": 1, "maxLength": 48 },
+        "entityId": { "type": "string", "maxLength": 128 },
+        "summary": { "type": "string", "minLength": 1, "maxLength": 300 },
+        "actorUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "actorRole": { "type": "string", "enum": ["Admin", "Accountant", "Salesperson", "Viewer"] },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "action", "entityType", "summary", "actorUid", "actorRole", "createdAt"]
+    },
+    "BusinessProfile": {
+      "title": "BusinessProfile",
+      "description": "Private onboarding profile and pharmacy compliance agreement for an authenticated user.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "businessName": { "type": "string", "minLength": 1, "maxLength": 140 },
+        "email": { "type": "string", "format": "email", "minLength": 3, "maxLength": 180 },
+        "phone": { "type": "string", "maxLength": 40 },
+        "address": { "type": "string", "minLength": 1, "maxLength": 300 },
+        "isOnlineWholesaler": { "type": "boolean" },
+        "isLicensedPharmacist": { "type": "boolean" },
+        "agreedMedicalOnlyAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "businessName", "email", "address", "isOnlineWholesaler", "isLicensedPharmacist", "agreedMedicalOnlyAt", "updatedAt"]
+    },
+    "Wholesaler": {
+      "title": "Wholesaler",
+      "description": "Directory listing for businesses opted in as online/wholesaler sellers.",
+      "type": "object",
+      "properties": {
+        "ownerUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "businessName": { "type": "string", "minLength": 1, "maxLength": 140 },
+        "phone": { "type": "string", "maxLength": 40 },
+        "address": { "type": "string", "minLength": 1, "maxLength": 300 },
+        "active": { "type": "boolean" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerUid", "businessName", "address", "active", "updatedAt"]
+    },
+    "WholesalerCatalogItem": {
+      "title": "WholesalerCatalogItem",
+      "description": "Publicly orderable inventory item published by an online/wholesaler seller (excludes costPrice).",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "name": { "type": "string", "minLength": 1, "maxLength": 140 },
+        "categoryName": { "type": "string", "maxLength": 80 },
+        "salePrice": { "type": "number" },
+        "stockQty": { "type": "number" },
+        "trackInventory": { "type": "boolean" },
+        "active": { "type": "boolean" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "ownerUid", "name", "salePrice", "stockQty", "trackInventory", "active", "updatedAt"]
+    },
+    "OnlineOrder": {
+      "title": "OnlineOrder",
+      "description": "Online order placed by a pharmacy/buyer to a selected wholesaler.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "orderNumber": { "type": "string", "minLength": 1, "maxLength": 48 },
+        "buyerUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "buyerBusinessName": { "type": "string", "minLength": 1, "maxLength": 140 },
+        "buyerPhone": { "type": "string", "maxLength": 40 },
+        "buyerAddress": { "type": "string", "maxLength": 300 },
+        "wholesalerUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "wholesalerName": { "type": "string", "minLength": 1, "maxLength": 140 },
+        "wholesalerPhone": { "type": "string", "maxLength": 40 },
+        "wholesalerAddress": { "type": "string", "maxLength": 300 },
+        "items": { "type": "array" },
+        "totalAmount": { "type": "number" },
+        "status": { "type": "string", "enum": ["pending", "confirmed", "dispatched", "delivered", "cancelled"] },
+        "notes": { "type": "string", "maxLength": 500 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "orderNumber", "buyerUid", "buyerBusinessName", "wholesalerUid", "wholesalerName", "items", "totalAmount", "status", "createdAt", "updatedAt"]
+    }
+  },
+  "firestore": {
+    "/members/{memberId}": { "schema": { "$ref": "OrgMember" }, "description": "Workspace user profiles and RBAC roles." },
+    "/settings/{settingId}": { "schema": { "$ref": "OrgSettings" }, "description": "Business settings document." },
+    "/counters/{counterId}": { "schema": { "$ref": "Counter" }, "description": "Atomic sequential invoice, quote, bill, and journal counters." },
+    "/taxRates/{taxRateId}": { "schema": { "$ref": "TaxRate" }, "description": "Configured tax rates." },
+    "/categories/{categoryId}": { "schema": { "$ref": "ProductCategory" }, "description": "Product categories." },
+    "/products/{productId}": { "schema": { "$ref": "Product" }, "description": "Inventory catalog." },
+    "/stockAdjustments/{adjustmentId}": { "schema": { "$ref": "StockAdjustment" }, "description": "Immutable stock movement audit records." },
+    "/contacts/{contactId}": { "schema": { "$ref": "Contact" }, "description": "Customer and supplier directory." },
+    "/documents/{docId}": { "schema": { "$ref": "TradeDocument" }, "description": "Quotations, invoices, bills, and returns." },
+    "/payments/{paymentId}": { "schema": { "$ref": "Payment" }, "description": "Recorded payments received and paid." },
+    "/accounts/{accountId}": { "schema": { "$ref": "Account" }, "description": "Chart of Accounts." },
+    "/journalEntries/{entryId}": { "schema": { "$ref": "JournalEntry" }, "description": "Double-entry journal entries." },
+    "/auditLogs/{logId}": { "schema": { "$ref": "AuditLog" }, "description": "Immutable audit log entries." },
+    "/businessProfiles/{uid}": { "schema": { "$ref": "BusinessProfile" }, "description": "Private onboarding profile and pharmacist agreement." },
+    "/wholesalers/{wholesalerId}": { "schema": { "$ref": "Wholesaler" }, "description": "Opted-in online/wholesaler business directory." },
+    "/wholesalers/{wholesalerId}/catalog/{productId}": { "schema": { "$ref": "WholesalerCatalogItem" }, "description": "Sellable inventory items published by each wholesaler." },
+    "/onlineOrders/{orderId}": { "schema": { "$ref": "OnlineOrder" }, "description": "Online medical orders between buyers and wholesalers." }
+  }
+}
