@@ -3,13 +3,13 @@ rules_version = '2';
 service cloud.firestore {
   match /databases/{database}/documents {
 
-    // Pillar 4.1: Global default-deny safety net
+    // Global default-deny safety net (also blocks all legacy global business collections)
     match /{document=**} {
       allow read, write: if false;
     }
 
     // ------------------------------------------------------------------
-    // Core Identity & Validation Primitives
+    // Core Identity & Multi-Tenant Primitives
     // ------------------------------------------------------------------
     function isSignedIn() {
       return request.auth != null;
@@ -17,10 +17,6 @@ service cloud.firestore {
 
     function isVerified() {
       return isSignedIn() && request.auth.token.email_verified == true;
-    }
-
-    function isBootstrappedAdmin() {
-      return isVerified() && request.auth.token.email == '0333913o541@gmail.com';
     }
 
     function isValidId(id) {
@@ -35,50 +31,19 @@ service cloud.firestore {
       return resource.data;
     }
 
-    function memberPath(uid) {
-      return /databases/$(database)/documents/members/$(uid);
-    }
-
     function isOwner(uid) {
       return isVerified() && request.auth.uid == uid;
     }
 
-    function hasMemberDoc() {
-      return exists(memberPath(request.auth.uid));
+    function tenantPath(ownerUid) {
+      return /databases/$(database)/documents/tenants/$(ownerUid);
     }
 
-    function memberRole() {
-      return get(memberPath(request.auth.uid)).data.role;
-    }
-
-    function isActiveMember() {
-      return isBootstrappedAdmin() || (
-        isVerified() &&
-        hasMemberDoc() &&
-        get(memberPath(request.auth.uid)).data.active == true
-      );
-    }
-
-    function isAdmin() {
-      return isBootstrappedAdmin() || (
-        isActiveMember() && memberRole() == 'Admin'
-      );
-    }
-
-    function isAccountant() {
-      return isAdmin() || (
-        isActiveMember() && memberRole() == 'Accountant'
-      );
-    }
-
-    function isSalesperson() {
-      return isAdmin() || isAccountant() || (
-        isActiveMember() && memberRole() == 'Salesperson'
-      );
-    }
-
-    function isViewer() {
-      return isActiveMember();
+    // Master Gate: verify caller owns parent tenant doc on every tenant subcollection write
+    function isTenantOwnerGate(ownerUid) {
+      return isOwner(ownerUid)
+        && exists(tenantPath(ownerUid))
+        && get(tenantPath(ownerUid)).data.ownerUid == request.auth.uid;
     }
 
     function isOptString(data, field, maxLen) {
@@ -107,6 +72,14 @@ service cloud.firestore {
         && data.updatedAt is timestamp;
     }
 
+    function isValidTenant(data) {
+      return data.keys().hasAll(['ownerUid', 'businessName', 'updatedAt'])
+        && data.keys().hasOnly(['ownerUid', 'businessName', 'updatedAt'])
+        && isValidId(data.ownerUid)
+        && data.businessName is string && data.businessName.size() >= 1 && data.businessName.size() <= 140
+        && data.updatedAt is timestamp;
+    }
+
     function isValidSettings(data) {
       return data.keys().hasAll(['businessName', 'currency', 'defaultTaxInclusive', 'invoicePrefix', 'quotePrefix', 'billPrefix', 'updatedAt', 'updatedBy'])
         && data.keys().hasOnly(['businessName', 'address', 'phone', 'email', 'taxId', 'currency', 'defaultTaxInclusive', 'invoicePrefix', 'quotePrefix', 'billPrefix', 'fiscalYearStart', 'updatedAt', 'updatedBy'])
@@ -122,7 +95,7 @@ service cloud.firestore {
         && data.billPrefix is string && data.billPrefix.size() >= 1 && data.billPrefix.size() <= 16
         && isOptString(data, 'fiscalYearStart', 10)
         && data.updatedAt is timestamp
-        && data.updatedBy is string && data.updatedBy.size() >= 1 && data.updatedBy.size() <= 128;
+        && data.updatedBy is string && data.updatedBy == request.auth.uid;
     }
 
     function isValidCounter(data) {
@@ -132,7 +105,7 @@ service cloud.firestore {
         && data.prefix is string && data.prefix.size() >= 1 && data.prefix.size() <= 20
         && data.nextSeq is int && data.nextSeq >= 1 && data.nextSeq <= 9999999
         && data.updatedAt is timestamp
-        && data.updatedBy is string && data.updatedBy.size() >= 1 && data.updatedBy.size() <= 128;
+        && data.updatedBy is string && data.updatedBy == request.auth.uid;
     }
 
     function isValidTaxRate(data) {
@@ -144,7 +117,7 @@ service cloud.firestore {
         && data.isDefault is bool
         && data.active is bool
         && data.updatedAt is timestamp
-        && data.updatedBy is string && data.updatedBy.size() >= 1 && data.updatedBy.size() <= 128;
+        && data.updatedBy is string && data.updatedBy == request.auth.uid;
     }
 
     function isValidCategory(data) {
@@ -154,7 +127,7 @@ service cloud.firestore {
         && data.name is string && data.name.size() >= 1 && data.name.size() <= 80
         && isOptString(data, 'description', 240)
         && data.updatedAt is timestamp
-        && data.updatedBy is string && data.updatedBy.size() >= 1 && data.updatedBy.size() <= 128;
+        && data.updatedBy is string && data.updatedBy == request.auth.uid;
     }
 
     function isValidProduct(data) {
@@ -176,7 +149,7 @@ service cloud.firestore {
         && data.version is int && data.version >= 1
         && isOptString(data, 'deviceId', 64)
         && data.updatedAt is timestamp
-        && data.updatedBy is string && data.updatedBy.size() >= 1 && data.updatedBy.size() <= 128;
+        && data.updatedBy is string && data.updatedBy == request.auth.uid;
     }
 
     function isValidStockAdjustment(data) {
@@ -192,7 +165,7 @@ service cloud.firestore {
         && data.reason is string && data.reason.size() >= 1 && data.reason.size() <= 80
         && isOptString(data, 'reference', 120)
         && data.createdAt is timestamp
-        && data.createdBy is string && data.createdBy.size() >= 1 && data.createdBy.size() <= 128;
+        && data.createdBy is string && data.createdBy == request.auth.uid;
     }
 
     function isValidContact(data) {
@@ -211,7 +184,7 @@ service cloud.firestore {
         && data.version is int && data.version >= 1
         && isOptString(data, 'deviceId', 64)
         && data.updatedAt is timestamp
-        && data.updatedBy is string && data.updatedBy.size() >= 1 && data.updatedBy.size() <= 128;
+        && data.updatedBy is string && data.updatedBy == request.auth.uid;
     }
 
     function isValidTradeDoc(data) {
@@ -244,7 +217,7 @@ service cloud.firestore {
         && isOptString(data, 'deviceId', 64)
         && data.createdAt is timestamp
         && data.updatedAt is timestamp
-        && data.createdBy is string && data.createdBy.size() >= 1 && data.createdBy.size() <= 128;
+        && data.createdBy is string && data.createdBy == request.auth.uid;
     }
 
     function isValidPayment(data) {
@@ -263,7 +236,7 @@ service cloud.firestore {
         && isValidId(data.accountId)
         && isOptString(data, 'notes', 300)
         && data.createdAt is timestamp
-        && data.createdBy is string && data.createdBy.size() >= 1 && data.createdBy.size() <= 128;
+        && data.createdBy is string && data.createdBy == request.auth.uid;
     }
 
     function isValidAccount(data) {
@@ -278,7 +251,7 @@ service cloud.firestore {
         && data.active is bool
         && isNum(data.openingBalance)
         && data.updatedAt is timestamp
-        && data.updatedBy is string && data.updatedBy.size() >= 1 && data.updatedBy.size() <= 128;
+        && data.updatedBy is string && data.updatedBy == request.auth.uid;
     }
 
     function isValidJournalEntry(data) {
@@ -298,7 +271,7 @@ service cloud.firestore {
         && data.lines is list && data.lines.size() >= 2 && data.lines.size() <= 30
         && data.lines[0] is map
         && data.createdAt is timestamp
-        && data.createdBy is string && data.createdBy.size() >= 1 && data.createdBy.size() <= 128;
+        && data.createdBy is string && data.createdBy == request.auth.uid;
     }
 
     function isValidAuditLog(data) {
@@ -341,12 +314,13 @@ service cloud.firestore {
 
     function isValidWholesalerCatalogItem(data) {
       return data.keys().hasAll(['id', 'ownerUid', 'name', 'salePrice', 'stockQty', 'trackInventory', 'active', 'updatedAt'])
-        && data.keys().hasOnly(['id', 'ownerUid', 'name', 'categoryName', 'salePrice', 'stockQty', 'trackInventory', 'active', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'ownerUid', 'name', 'categoryName', 'salePrice', 'discountPercent', 'stockQty', 'trackInventory', 'active', 'updatedAt'])
         && isValidId(data.id)
         && isValidId(data.ownerUid)
         && data.name is string && data.name.size() >= 1 && data.name.size() <= 140
         && isOptString(data, 'categoryName', 80)
         && isNum(data.salePrice) && data.salePrice >= 0
+        && (!('discountPercent' in data) || (isNum(data.discountPercent) && data.discountPercent >= 0 && data.discountPercent <= 100))
         && isNum(data.stockQty)
         && data.trackInventory is bool
         && data.active is bool
@@ -376,42 +350,31 @@ service cloud.firestore {
     }
 
     // ------------------------------------------------------------------
-    // Collection Rules
+    // Strictly Owner-Isolated Account Profile & Onboarding PII
     // ------------------------------------------------------------------
-
-    // Members: PII isolated — owner or Admin can read single doc; only Admin can list/change roles.
     match /members/{memberId} {
-      allow get: if isValidId(memberId) && (isOwner(memberId) || isAdmin());
-      allow list: if isAdmin();
-      allow create: if isVerified()
-        && isValidId(memberId)
+      allow get: if isValidId(memberId) && isOwner(memberId);
+      allow list: if false;
+      allow create: if isValidId(memberId)
+        && isOwner(memberId)
         && isValidMember(incoming())
         && incoming().uid == memberId
-        && incoming().updatedAt == request.time
-        && (
-          isAdmin() || (
-            isOwner(memberId)
-            && incoming().email == request.auth.token.email
-            && incoming().role == 'Viewer'
-            && incoming().active == true
-          )
-        );
-      allow update: if isVerified()
-        && isValidId(memberId)
+        && incoming().email == request.auth.token.email
+        && incoming().role == 'Admin'
+        && incoming().active == true
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(memberId)
+        && isOwner(memberId)
         && isValidMember(incoming())
         && incoming().uid == existing().uid
         && incoming().updatedAt == request.time
-        && (
-          (isAdmin() && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'role', 'active', 'updatedAt']))
-          || (isOwner(memberId) && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'updatedAt']))
-        );
-      allow delete: if isValidId(memberId) && isAdmin() && memberId != request.auth.uid;
+        && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'updatedAt']);
+      allow delete: if false;
     }
 
-    // Business Profiles: PII strictly isolated to owner or Admin
     match /businessProfiles/{uid} {
-      allow get: if isValidId(uid) && (isOwner(uid) || isAdmin());
-      allow list: if isAdmin();
+      allow get: if isValidId(uid) && isOwner(uid);
+      allow list: if false;
       allow create: if isValidId(uid)
         && isOwner(uid)
         && isValidBusinessProfile(incoming())
@@ -425,32 +388,262 @@ service cloud.firestore {
         && incoming().agreedMedicalOnlyAt == existing().agreedMedicalOnlyAt
         && incoming().updatedAt == request.time
         && incoming().diff(existing()).affectedKeys().hasOnly(['businessName', 'email', 'phone', 'address', 'isOnlineWholesaler', 'updatedAt']);
-      allow delete: if isValidId(uid) && isAdmin();
+      allow delete: if false;
     }
 
-    // Wholesalers: Opted-in business directory visible to verified users for ordering
+    // ------------------------------------------------------------------
+    // Multi-Tenant Isolated Business Workspaces (/tenants/{ownerUid}/...)
+    // Users can ONLY read or write their own tenant's business data.
+    // ------------------------------------------------------------------
+    match /tenants/{ownerUid} {
+      allow get: if isValidId(ownerUid) && isOwner(ownerUid);
+      allow list: if false;
+      allow create: if isValidId(ownerUid)
+        && isOwner(ownerUid)
+        && isValidTenant(incoming())
+        && incoming().ownerUid == ownerUid
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(ownerUid)
+        && isOwner(ownerUid)
+        && isValidTenant(incoming())
+        && incoming().ownerUid == existing().ownerUid
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['businessName', 'updatedAt']);
+      allow delete: if false;
+
+      match /settings/{settingId} {
+        allow get: if isValidId(ownerUid) && isValidId(settingId) && isOwner(ownerUid);
+        allow list: if isOwner(ownerUid);
+        allow create, update: if isValidId(ownerUid)
+          && isValidId(settingId)
+          && isTenantOwnerGate(ownerUid)
+          && isValidSettings(incoming())
+          && incoming().updatedAt == request.time;
+        allow delete: if false;
+      }
+
+      match /counters/{counterId} {
+        allow get: if isValidId(ownerUid) && isValidId(counterId) && isOwner(ownerUid);
+        allow list: if isOwner(ownerUid);
+        allow create: if isValidId(ownerUid)
+          && isValidId(counterId)
+          && isTenantOwnerGate(ownerUid)
+          && isValidCounter(incoming())
+          && incoming().id == counterId
+          && incoming().updatedAt == request.time;
+        allow update: if isValidId(ownerUid)
+          && isValidId(counterId)
+          && isTenantOwnerGate(ownerUid)
+          && isValidCounter(incoming())
+          && incoming().id == existing().id
+          && incoming().nextSeq > existing().nextSeq
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly(['nextSeq', 'updatedAt', 'updatedBy']);
+        allow delete: if false;
+      }
+
+      match /taxRates/{taxRateId} {
+        allow get: if isValidId(ownerUid) && isValidId(taxRateId) && isOwner(ownerUid);
+        allow list: if isOwner(ownerUid);
+        allow create: if isValidId(ownerUid)
+          && isValidId(taxRateId)
+          && isTenantOwnerGate(ownerUid)
+          && isValidTaxRate(incoming())
+          && incoming().id == taxRateId
+          && incoming().updatedAt == request.time;
+        allow update: if isValidId(ownerUid)
+          && isValidId(taxRateId)
+          && isTenantOwnerGate(ownerUid)
+          && isValidTaxRate(incoming())
+          && incoming().id == existing().id
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'rate', 'isDefault', 'active', 'updatedAt', 'updatedBy']);
+        allow delete: if isValidId(ownerUid) && isValidId(taxRateId) && isOwner(ownerUid);
+      }
+
+      match /categories/{categoryId} {
+        allow get: if isValidId(ownerUid) && isValidId(categoryId) && isOwner(ownerUid);
+        allow list: if isOwner(ownerUid);
+        allow create: if isValidId(ownerUid)
+          && isValidId(categoryId)
+          && isTenantOwnerGate(ownerUid)
+          && isValidCategory(incoming())
+          && incoming().id == categoryId
+          && incoming().updatedAt == request.time;
+        allow update: if isValidId(ownerUid)
+          && isValidId(categoryId)
+          && isTenantOwnerGate(ownerUid)
+          && isValidCategory(incoming())
+          && incoming().id == existing().id
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'description', 'updatedAt', 'updatedBy']);
+        allow delete: if isValidId(ownerUid) && isValidId(categoryId) && isOwner(ownerUid);
+      }
+
+      match /products/{productId} {
+        allow get: if isValidId(ownerUid) && isValidId(productId) && isOwner(ownerUid);
+        allow list: if isOwner(ownerUid);
+        allow create: if isValidId(ownerUid)
+          && isValidId(productId)
+          && isTenantOwnerGate(ownerUid)
+          && isValidProduct(incoming())
+          && incoming().id == productId
+          && incoming().updatedAt == request.time;
+        allow update: if isValidId(ownerUid)
+          && isValidId(productId)
+          && isTenantOwnerGate(ownerUid)
+          && isValidProduct(incoming())
+          && incoming().id == existing().id
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly(['sku', 'name', 'categoryId', 'categoryName', 'unit', 'costPrice', 'salePrice', 'discountPercent', 'taxRateId', 'stockQty', 'reorderLevel', 'trackInventory', 'version', 'deviceId', 'updatedAt', 'updatedBy']);
+        allow delete: if isValidId(ownerUid) && isValidId(productId) && isOwner(ownerUid);
+      }
+
+      match /stockAdjustments/{adjustmentId} {
+        allow get: if isValidId(ownerUid) && isValidId(adjustmentId) && isOwner(ownerUid);
+        allow list: if isOwner(ownerUid);
+        allow create: if isValidId(ownerUid)
+          && isValidId(adjustmentId)
+          && isTenantOwnerGate(ownerUid)
+          && isValidStockAdjustment(incoming())
+          && incoming().id == adjustmentId
+          && incoming().createdAt == request.time;
+        allow update, delete: if false;
+      }
+
+      match /contacts/{contactId} {
+        allow get: if isValidId(ownerUid) && isValidId(contactId) && isOwner(ownerUid);
+        allow list: if isOwner(ownerUid);
+        allow create: if isValidId(ownerUid)
+          && isValidId(contactId)
+          && isTenantOwnerGate(ownerUid)
+          && isValidContact(incoming())
+          && incoming().id == contactId
+          && incoming().updatedAt == request.time;
+        allow update: if isValidId(ownerUid)
+          && isValidId(contactId)
+          && isTenantOwnerGate(ownerUid)
+          && isValidContact(incoming())
+          && incoming().id == existing().id
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly(['type', 'name', 'contactPerson', 'email', 'phone', 'address', 'taxNumber', 'openingBalance', 'active', 'version', 'deviceId', 'updatedAt', 'updatedBy']);
+        allow delete: if isValidId(ownerUid) && isValidId(contactId) && isOwner(ownerUid);
+      }
+
+      match /documents/{docId} {
+        allow get: if isValidId(ownerUid) && isValidId(docId) && isOwner(ownerUid);
+        allow list: if isOwner(ownerUid);
+        allow create: if isValidId(ownerUid)
+          && isValidId(docId)
+          && isTenantOwnerGate(ownerUid)
+          && isValidTradeDoc(incoming())
+          && incoming().id == docId
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time;
+        allow update: if isValidId(ownerUid)
+          && isValidId(docId)
+          && isTenantOwnerGate(ownerUid)
+          && isValidTradeDoc(incoming())
+          && incoming().id == existing().id
+          && incoming().createdAt == existing().createdAt
+          && incoming().createdBy == existing().createdBy
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly(['docNumber', 'provisionalNumber', 'isProvisional', 'status', 'contactId', 'contactName', 'contactPhone', 'issueDate', 'dueDate', 'taxInclusive', 'subtotal', 'taxTotal', 'discountTotal', 'totalAmount', 'amountPaid', 'paymentTerms', 'totalProfit', 'notes', 'lineItems', 'linkedDocId', 'version', 'deviceId', 'updatedAt']);
+        allow delete: if isValidId(ownerUid) && isValidId(docId) && isOwner(ownerUid);
+      }
+
+      match /payments/{paymentId} {
+        allow get: if isValidId(ownerUid) && isValidId(paymentId) && isOwner(ownerUid);
+        allow list: if isOwner(ownerUid);
+        allow create: if isValidId(ownerUid)
+          && isValidId(paymentId)
+          && isTenantOwnerGate(ownerUid)
+          && isValidPayment(incoming())
+          && incoming().id == paymentId
+          && incoming().createdAt == request.time;
+        allow update: if false;
+        allow delete: if isValidId(ownerUid) && isValidId(paymentId) && isOwner(ownerUid);
+      }
+
+      match /accounts/{accountId} {
+        allow get: if isValidId(ownerUid) && isValidId(accountId) && isOwner(ownerUid);
+        allow list: if isOwner(ownerUid);
+        allow create: if isValidId(ownerUid)
+          && isValidId(accountId)
+          && isTenantOwnerGate(ownerUid)
+          && isValidAccount(incoming())
+          && incoming().id == accountId
+          && incoming().updatedAt == request.time;
+        allow update: if isValidId(ownerUid)
+          && isValidId(accountId)
+          && isTenantOwnerGate(ownerUid)
+          && isValidAccount(incoming())
+          && incoming().id == existing().id
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly(['code', 'name', 'type', 'subType', 'active', 'openingBalance', 'updatedAt', 'updatedBy']);
+        allow delete: if isValidId(ownerUid) && isValidId(accountId) && isOwner(ownerUid) && existing().isSystem == false;
+      }
+
+      match /journalEntries/{entryId} {
+        allow get: if isValidId(ownerUid) && isValidId(entryId) && isOwner(ownerUid);
+        allow list: if isOwner(ownerUid);
+        allow create: if isValidId(ownerUid)
+          && isValidId(entryId)
+          && isTenantOwnerGate(ownerUid)
+          && isValidJournalEntry(incoming())
+          && incoming().id == entryId
+          && incoming().createdAt == request.time
+          && incoming().status == 'posted';
+        allow update: if isValidId(ownerUid)
+          && isValidId(entryId)
+          && isTenantOwnerGate(ownerUid)
+          && isValidJournalEntry(incoming())
+          && incoming().id == existing().id
+          && incoming().createdAt == existing().createdAt
+          && incoming().createdBy == existing().createdBy
+          && existing().status == 'posted'
+          && incoming().status == 'void'
+          && incoming().diff(existing()).affectedKeys().hasOnly(['status']);
+        allow delete: if false;
+      }
+
+      match /auditLogs/{logId} {
+        allow get: if isValidId(ownerUid) && isValidId(logId) && isOwner(ownerUid);
+        allow list: if isOwner(ownerUid);
+        allow create: if isValidId(ownerUid)
+          && isValidId(logId)
+          && isTenantOwnerGate(ownerUid)
+          && isValidAuditLog(incoming())
+          && incoming().id == logId
+          && incoming().createdAt == request.time;
+        allow update, delete: if false;
+      }
+    }
+
+    // ------------------------------------------------------------------
+    // Opted-In Wholesaler Directory & Seller-Scoped Public Catalog
+    // Only non-sensitive sellable fields (excludes email & costPrice).
+    // ------------------------------------------------------------------
     match /wholesalers/{wholesalerId} {
-      allow get: if isValidId(wholesalerId) && isVerified() && (existing().active == true || isOwner(wholesalerId) || isAdmin());
-      allow list: if isVerified() && (resource.data.active == true || resource.data.ownerUid == request.auth.uid || isAdmin());
+      allow get: if isValidId(wholesalerId) && (isOwner(wholesalerId) || (isVerified() && existing().active == true));
+      allow list: if isVerified() && (resource.data.active == true || resource.data.ownerUid == request.auth.uid);
       allow create: if isValidId(wholesalerId)
         && isOwner(wholesalerId)
         && isValidWholesaler(incoming())
         && incoming().ownerUid == request.auth.uid
         && incoming().updatedAt == request.time;
       allow update: if isValidId(wholesalerId)
+        && isOwner(wholesalerId)
         && isValidWholesaler(incoming())
         && incoming().ownerUid == existing().ownerUid
         && incoming().updatedAt == request.time
-        && (
-          (isOwner(wholesalerId) && incoming().diff(existing()).affectedKeys().hasOnly(['businessName', 'phone', 'address', 'active', 'updatedAt']))
-          || isAdmin()
-        );
-      allow delete: if isValidId(wholesalerId) && (isOwner(wholesalerId) || isAdmin());
+        && incoming().diff(existing()).affectedKeys().hasOnly(['businessName', 'phone', 'address', 'active', 'updatedAt']);
+      allow delete: if isValidId(wholesalerId) && isOwner(wholesalerId);
 
-      // Published sellable catalog items (excludes costPrice)
+      // Published sellable catalog items strictly scoped to this seller (excludes costPrice)
       match /catalog/{productId} {
-        allow get: if isValidId(wholesalerId) && isValidId(productId) && isVerified() && (existing().active == true || existing().ownerUid == request.auth.uid || isAdmin());
-        allow list: if isVerified() && (resource.data.active == true || resource.data.ownerUid == request.auth.uid || isAdmin());
+        allow get: if isValidId(wholesalerId) && isValidId(productId) && (isOwner(wholesalerId) || (isVerified() && existing().active == true));
+        allow list: if isVerified() && (resource.data.active == true || resource.data.ownerUid == request.auth.uid);
         allow create: if isValidId(wholesalerId)
           && isValidId(productId)
           && isOwner(wholesalerId)
@@ -467,23 +660,23 @@ service cloud.firestore {
           && incoming().id == existing().id
           && incoming().ownerUid == existing().ownerUid
           && incoming().updatedAt == request.time
-          && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'categoryName', 'salePrice', 'stockQty', 'trackInventory', 'active', 'updatedAt'])
+          && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'categoryName', 'salePrice', 'discountPercent', 'stockQty', 'trackInventory', 'active', 'updatedAt'])
           && get(/databases/$(database)/documents/wholesalers/$(wholesalerId)).data.ownerUid == request.auth.uid;
-        allow delete: if isValidId(wholesalerId) && isValidId(productId) && (isOwner(wholesalerId) || isAdmin());
+        allow delete: if isValidId(wholesalerId) && isValidId(productId) && isOwner(wholesalerId);
       }
     }
 
-    // Online Orders: Readable/writable only by buyer, target wholesaler, or Admin
+    // ------------------------------------------------------------------
+    // Online Orders: Strictly visible ONLY to buyer or target seller
+    // ------------------------------------------------------------------
     match /onlineOrders/{orderId} {
       allow get: if isValidId(orderId) && isVerified() && (
         existing().buyerUid == request.auth.uid
         || existing().wholesalerUid == request.auth.uid
-        || isAdmin()
       );
       allow list: if isVerified() && (
         resource.data.buyerUid == request.auth.uid
         || resource.data.wholesalerUid == request.auth.uid
-        || isAdmin()
       );
       allow create: if isValidId(orderId)
         && isVerified()
@@ -505,8 +698,7 @@ service cloud.firestore {
         && incoming().createdAt == existing().createdAt
         && incoming().updatedAt == request.time
         && (
-          isAdmin()
-          || (
+          (
             existing().status != 'delivered'
             && existing().status != 'cancelled'
             && existing().wholesalerUid == request.auth.uid
@@ -519,221 +711,7 @@ service cloud.firestore {
             && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt'])
           )
         );
-      allow delete: if isValidId(orderId) && isAdmin();
-    }
-
-    match /settings/{settingId} {
-      allow get: if isValidId(settingId) && isViewer();
-      allow list: if isViewer();
-      allow create, update: if isValidId(settingId)
-        && isValidSettings(incoming())
-        && incoming().updatedAt == request.time
-        && incoming().updatedBy == request.auth.uid
-        && isAdmin();
       allow delete: if false;
-    }
-
-    match /counters/{counterId} {
-      allow get: if isValidId(counterId) && isViewer();
-      allow list: if isViewer();
-      allow create: if isValidId(counterId)
-        && isValidCounter(incoming())
-        && incoming().updatedAt == request.time
-        && incoming().updatedBy == request.auth.uid
-        && isSalesperson();
-      allow update: if isValidId(counterId)
-        && isValidCounter(incoming())
-        && incoming().updatedAt == request.time
-        && incoming().updatedBy == request.auth.uid
-        && incoming().nextSeq > existing().nextSeq
-        && incoming().diff(existing()).affectedKeys().hasOnly(['nextSeq', 'updatedAt', 'updatedBy'])
-        && isSalesperson();
-      allow delete: if false;
-    }
-
-    match /taxRates/{taxRateId} {
-      allow get: if isValidId(taxRateId) && isViewer();
-      allow list: if isViewer();
-      allow create: if isValidId(taxRateId)
-        && isValidTaxRate(incoming())
-        && incoming().updatedAt == request.time
-        && incoming().updatedBy == request.auth.uid
-        && isAccountant();
-      allow update: if isValidId(taxRateId)
-        && isValidTaxRate(incoming())
-        && incoming().updatedAt == request.time
-        && incoming().updatedBy == request.auth.uid
-        && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'rate', 'isDefault', 'active', 'updatedAt', 'updatedBy'])
-        && isAccountant();
-      allow delete: if isValidId(taxRateId) && isAdmin();
-    }
-
-    match /categories/{categoryId} {
-      allow get: if isValidId(categoryId) && isViewer();
-      allow list: if isViewer();
-      allow create: if isValidId(categoryId)
-        && isValidCategory(incoming())
-        && incoming().updatedAt == request.time
-        && incoming().updatedBy == request.auth.uid
-        && isAccountant();
-      allow update: if isValidId(categoryId)
-        && isValidCategory(incoming())
-        && incoming().updatedAt == request.time
-        && incoming().updatedBy == request.auth.uid
-        && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'description', 'updatedAt', 'updatedBy'])
-        && isAccountant();
-      allow delete: if isValidId(categoryId) && isAdmin();
-    }
-
-    match /products/{productId} {
-      allow get: if isValidId(productId) && isViewer();
-      allow list: if isViewer();
-      allow create: if isValidId(productId)
-        && isValidProduct(incoming())
-        && incoming().updatedAt == request.time
-        && incoming().updatedBy == request.auth.uid
-        && isAccountant();
-      allow update: if isValidId(productId)
-        && isValidProduct(incoming())
-        && incoming().updatedAt == request.time
-        && incoming().updatedBy == request.auth.uid
-        && (
-          (isAccountant() && incoming().diff(existing()).affectedKeys().hasOnly(['sku', 'name', 'categoryId', 'categoryName', 'unit', 'costPrice', 'salePrice', 'discountPercent', 'taxRateId', 'stockQty', 'reorderLevel', 'trackInventory', 'version', 'deviceId', 'updatedAt', 'updatedBy']))
-          || (isSalesperson() && incoming().diff(existing()).affectedKeys().hasOnly(['stockQty', 'version', 'deviceId', 'updatedAt', 'updatedBy']))
-        );
-      allow delete: if isValidId(productId) && isAdmin();
-    }
-
-    match /stockAdjustments/{adjustmentId} {
-      allow get: if isValidId(adjustmentId) && isViewer();
-      allow list: if isViewer();
-      allow create: if isValidId(adjustmentId)
-        && isValidStockAdjustment(incoming())
-        && incoming().createdAt == request.time
-        && incoming().createdBy == request.auth.uid
-        && isSalesperson();
-      allow update, delete: if false;
-    }
-
-    match /contacts/{contactId} {
-      allow get: if isValidId(contactId) && isViewer();
-      allow list: if isViewer();
-      allow create: if isValidId(contactId)
-        && isValidContact(incoming())
-        && incoming().updatedAt == request.time
-        && incoming().updatedBy == request.auth.uid
-        && isSalesperson();
-      allow update: if isValidId(contactId)
-        && isValidContact(incoming())
-        && incoming().updatedAt == request.time
-        && incoming().updatedBy == request.auth.uid
-        && incoming().diff(existing()).affectedKeys().hasOnly(['type', 'name', 'contactPerson', 'email', 'phone', 'address', 'taxNumber', 'openingBalance', 'active', 'version', 'deviceId', 'updatedAt', 'updatedBy'])
-        && isSalesperson();
-      allow delete: if isValidId(contactId) && isAdmin();
-    }
-
-    match /documents/{docId} {
-      allow get: if isValidId(docId) && isViewer();
-      allow list: if isViewer();
-      allow create: if isValidId(docId)
-        && isValidTradeDoc(incoming())
-        && incoming().createdAt == request.time
-        && incoming().updatedAt == request.time
-        && incoming().createdBy == request.auth.uid
-        && (
-          isAccountant()
-          || (isSalesperson() && incoming().docType in ['quotation', 'invoice', 'sales_return'])
-        );
-      allow update: if isValidId(docId)
-        && isValidTradeDoc(incoming())
-        && incoming().createdAt == existing().createdAt
-        && incoming().createdBy == existing().createdBy
-        && incoming().updatedAt == request.time
-        && (
-          isAdmin()
-          || (
-            existing().status != 'void'
-            && isAccountant()
-            && incoming().diff(existing()).affectedKeys().hasOnly(['docNumber', 'provisionalNumber', 'isProvisional', 'status', 'contactId', 'contactName', 'contactPhone', 'issueDate', 'dueDate', 'taxInclusive', 'subtotal', 'taxTotal', 'discountTotal', 'totalAmount', 'amountPaid', 'paymentTerms', 'totalProfit', 'notes', 'lineItems', 'linkedDocId', 'version', 'deviceId', 'updatedAt'])
-          )
-          || (
-            existing().status != 'void'
-            && isSalesperson()
-            && existing().docType in ['quotation', 'invoice', 'sales_return']
-            && incoming().diff(existing()).affectedKeys().hasOnly(['docNumber', 'provisionalNumber', 'isProvisional', 'status', 'amountPaid', 'notes', 'linkedDocId', 'version', 'deviceId', 'updatedAt'])
-          )
-        );
-      allow delete: if isValidId(docId) && isAdmin();
-    }
-
-    match /payments/{paymentId} {
-      allow get: if isValidId(paymentId) && isViewer();
-      allow list: if isViewer();
-      allow create: if isValidId(paymentId)
-        && isValidPayment(incoming())
-        && incoming().createdAt == request.time
-        && incoming().createdBy == request.auth.uid
-        && (
-          isAccountant()
-          || (isSalesperson() && incoming().paymentType == 'received')
-        );
-      allow update: if false;
-      allow delete: if isValidId(paymentId) && isAdmin();
-    }
-
-    match /accounts/{accountId} {
-      allow get: if isValidId(accountId) && isViewer();
-      allow list: if isViewer();
-      allow create: if isValidId(accountId)
-        && isValidAccount(incoming())
-        && incoming().updatedAt == request.time
-        && incoming().updatedBy == request.auth.uid
-        && isAccountant();
-      allow update: if isValidId(accountId)
-        && isValidAccount(incoming())
-        && incoming().updatedAt == request.time
-        && incoming().updatedBy == request.auth.uid
-        && incoming().diff(existing()).affectedKeys().hasOnly(['code', 'name', 'type', 'subType', 'active', 'openingBalance', 'updatedAt', 'updatedBy'])
-        && isAccountant();
-      allow delete: if isValidId(accountId) && isAdmin() && existing().isSystem == false;
-    }
-
-    match /journalEntries/{entryId} {
-      allow get: if isValidId(entryId) && isViewer();
-      allow list: if isViewer();
-      allow create: if isValidId(entryId)
-        && isValidJournalEntry(incoming())
-        && incoming().createdAt == request.time
-        && incoming().createdBy == request.auth.uid
-        && incoming().status == 'posted'
-        && (
-          isAccountant()
-          || (isSalesperson() && incoming().referenceType in ['invoice', 'payment', 'sales_return'])
-        );
-      allow update: if isValidId(entryId)
-        && isValidJournalEntry(incoming())
-        && incoming().createdAt == existing().createdAt
-        && incoming().createdBy == existing().createdBy
-        && (
-          isAdmin()
-          || (
-            existing().status == 'posted'
-            && incoming().status == 'void'
-            && isAccountant()
-            && incoming().diff(existing()).affectedKeys().hasOnly(['status'])
-          )
-        );
-      allow delete: if false;
-    }
-
-    match /auditLogs/{logId} {
-      allow get: if isValidId(logId) && isAccountant();
-      allow list: if isAccountant();
-      allow create: if isValidId(logId)
-        && isValidAuditLog(incoming())
-        && incoming().createdAt == request.time
-        && isActiveMember();
-      allow update, delete: if false;
     }
   }
 }

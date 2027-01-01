@@ -41,6 +41,37 @@ function normalizeDoc<T>(raw: Record<string, unknown>, id: string): T {
   return out as T;
 }
 
+function tenantCollectionRef(ownerUid: string, colName: string) {
+  return collection(db, 'tenants', ownerUid, colName);
+}
+
+function tenantDocRef(ownerUid: string, colName: string, docId: string) {
+  return doc(db, 'tenants', ownerUid, colName, docId);
+}
+
+export async function ensureTenantDocument(ownerUid: string, businessName?: string): Promise<void> {
+  const path = `tenants/${ownerUid}`;
+  const ref = doc(db, 'tenants', ownerUid);
+  const safeName = (businessName || 'My Business').trim().slice(0, 140) || 'My Business';
+  try {
+    const snap = await getDoc(ref);
+    if (!snap.exists()) {
+      await setDoc(ref, {
+        ownerUid,
+        businessName: safeName,
+        updatedAt: serverTimestamp(),
+      });
+    } else if (businessName && businessName.trim() && snap.data().businessName !== safeName) {
+      await updateDoc(ref, {
+        businessName: safeName,
+        updatedAt: serverTimestamp(),
+      });
+    }
+  } catch (err) {
+    handleFirestoreError(err, OperationType.WRITE, path);
+  }
+}
+
 export function toFirestoreWritePayload(
   col: SyncCollection,
   payload: Record<string, unknown>,
@@ -52,7 +83,15 @@ export function toFirestoreWritePayload(
     if (v !== undefined) clean[k] = v;
   }
 
-  if (col === 'settings' || col === 'counters' || col === 'taxRates' || col === 'categories' || col === 'products' || col === 'contacts' || col === 'accounts') {
+  if (
+    col === 'settings' ||
+    col === 'counters' ||
+    col === 'taxRates' ||
+    col === 'categories' ||
+    col === 'products' ||
+    col === 'contacts' ||
+    col === 'accounts'
+  ) {
     clean.updatedAt = serverTimestamp();
     clean.updatedBy = actorUid;
   } else if (col === 'documents') {
@@ -85,7 +124,7 @@ export async function allocateRemoteSequence(
   prefix: string,
   actorUid: string
 ): Promise<string> {
-  const ref = doc(db, 'counters', counterId);
+  const ref = tenantDocRef(actorUid, 'counters', counterId);
   try {
     const seq = await runTransaction(db, async (tx) => {
       const snap = await tx.get(ref);
@@ -103,7 +142,7 @@ export async function allocateRemoteSequence(
     const year = new Date().getFullYear();
     return `${prefix}-${year}-${String(seq).padStart(4, '0')}`;
   } catch (err) {
-    handleFirestoreError(err, OperationType.WRITE, `counters/${counterId}`);
+    handleFirestoreError(err, OperationType.WRITE, `tenants/${actorUid}/counters/${counterId}`);
   }
 }
 
@@ -122,8 +161,15 @@ export async function flushOutboxQueue(
   const reconciledDocNumbers: Array<{ docId: string; newNumber: string }> = [];
   let syncedCount = 0;
 
+  if (queue.length > 0) {
+    await ensureTenantDocument(actorUid);
+  }
+
   for (const mut of queue) {
-    const ref = doc(db, mut.collection, mut.docId);
+    const ref =
+      mut.collection === 'onlineOrders'
+        ? doc(db, 'onlineOrders', mut.docId)
+        : tenantDocRef(actorUid, mut.collection, mut.docId);
     try {
       if (mut.operation === 'delete') {
         await deleteDoc(ref);
@@ -156,7 +202,7 @@ export async function flushOutboxQueue(
 
       const writeData = toFirestoreWritePayload(mut.collection, mut.payload, mut.operation, actorUid);
 
-      // Reconcile offline provisional invoice numbers atomically via counter transaction
+      // Reconcile offline provisional invoice numbers atomically via tenant counter transaction
       if (mut.collection === 'documents' && mut.operation === 'create' && mut.payload.isProvisional) {
         const docType = String(mut.payload.docType || 'invoice');
         const prefix =
@@ -196,16 +242,15 @@ export async function flushOutboxQueue(
 }
 
 export async function pullWorkspaceFromFirestore(
-  fallback: WorkspaceSnapshot,
-  isAdmin: boolean,
-  isAccountant: boolean
+  ownerUid: string,
+  fallback: WorkspaceSnapshot
 ): Promise<WorkspaceSnapshot> {
   const safeList = async <T,>(colName: string, cap = 200): Promise<T[]> => {
     try {
-      const snap = await getDocs(query(collection(db, colName), limit(cap)));
+      const snap = await getDocs(query(tenantCollectionRef(ownerUid, colName), limit(cap)));
       return snap.docs.map((d) => normalizeDoc<T>(d.data() as Record<string, unknown>, d.id));
     } catch (err) {
-      handleFirestoreError(err, OperationType.LIST, colName);
+      handleFirestoreError(err, OperationType.LIST, `tenants/${ownerUid}/${colName}`);
     }
   };
 
@@ -221,6 +266,7 @@ export async function pullWorkspaceFromFirestore(
     accounts,
     journalEntries,
     counters,
+    auditLogs,
   ] = await Promise.all([
     safeList<WorkspaceSnapshot['settings']>('settings', 5),
     safeList<WorkspaceSnapshot['taxRates'][number]>('taxRates', 50),
@@ -233,17 +279,8 @@ export async function pullWorkspaceFromFirestore(
     safeList<WorkspaceSnapshot['accounts'][number]>('accounts', 150),
     safeList<WorkspaceSnapshot['journalEntries'][number]>('journalEntries', 200),
     safeList<WorkspaceSnapshot['counters'][number]>('counters', 20),
+    safeList<WorkspaceSnapshot['auditLogs'][number]>('auditLogs', 100),
   ]);
-
-  let members: WorkspaceSnapshot['members'] = fallback.members;
-  if (isAdmin) {
-    members = await safeList<WorkspaceSnapshot['members'][number]>('members', 100);
-  }
-
-  let auditLogs: WorkspaceSnapshot['auditLogs'] = [];
-  if (isAccountant) {
-    auditLogs = await safeList<WorkspaceSnapshot['auditLogs'][number]>('auditLogs', 100);
-  }
 
   return {
     settings: settingsList[0] || fallback.settings,
@@ -257,7 +294,7 @@ export async function pullWorkspaceFromFirestore(
     accounts: accounts.length ? accounts : fallback.accounts,
     journalEntries,
     counters: counters.length ? counters : fallback.counters,
-    members,
+    members: fallback.members,
     auditLogs,
     businessProfile: fallback.businessProfile,
     wholesalers: fallback.wholesalers || [],
@@ -288,6 +325,7 @@ export async function fetchBusinessProfile(uid: string): Promise<BusinessProfile
 }
 
 export async function saveBusinessProfileRemote(profile: BusinessProfile): Promise<void> {
+  await ensureTenantDocument(profile.uid, profile.businessName);
   const profileRef = doc(db, 'businessProfiles', profile.uid);
   const wholesalerRef = doc(db, 'wholesalers', profile.uid);
 
@@ -344,20 +382,44 @@ export async function saveBusinessProfileRemote(profile: BusinessProfile): Promi
   }
 }
 
+export async function ensureWholesalerDocument(profile: BusinessProfile): Promise<void> {
+  if (!profile.isOnlineWholesaler) return;
+  const wholesalerRef = doc(db, 'wholesalers', profile.uid);
+  try {
+    const existingWholesaler = await getDoc(wholesalerRef);
+    if (!existingWholesaler.exists()) {
+      await setDoc(wholesalerRef, {
+        ownerUid: profile.uid,
+        businessName: profile.businessName.trim().slice(0, 140) || 'My Business',
+        phone: (profile.phone || '').trim().slice(0, 40),
+        address: profile.address.trim().slice(0, 300) || '-',
+        active: true,
+        updatedAt: serverTimestamp(),
+      });
+    }
+  } catch (err) {
+    handleFirestoreError(err, OperationType.WRITE, `wholesalers/${profile.uid}`);
+  }
+}
+
 export async function syncWholesalerCatalogItem(
   ownerUid: string,
   product: Product,
   active = true
 ): Promise<void> {
+  const safeName = product.name.trim().slice(0, 140);
+  if (!safeName) return;
+
   const path = `wholesalers/${ownerUid}/catalog/${product.id}`;
   const ref = doc(db, 'wholesalers', ownerUid, 'catalog', product.id);
   const payload = {
-    name: product.name.trim(),
-    categoryName: (product.categoryName || '').trim(),
-    salePrice: Number(product.salePrice) || 0,
+    name: safeName,
+    categoryName: (product.categoryName || '').trim().slice(0, 80),
+    salePrice: Math.max(0, Number(product.salePrice) || 0),
+    discountPercent: Math.min(100, Math.max(0, Number(product.discountPercent) || 0)),
     stockQty: Number(product.stockQty) || 0,
     trackInventory: Boolean(product.trackInventory),
-    active,
+    active: Boolean(active),
     updatedAt: serverTimestamp(),
   };
 
@@ -377,55 +439,58 @@ export async function syncWholesalerCatalogItem(
   }
 }
 
-export async function fetchWholesalersWithCatalog(): Promise<Wholesaler[]> {
+export async function fetchWholesalersDirectory(): Promise<Wholesaler[]> {
   try {
     const snap = await getDocs(
       query(collection(db, 'wholesalers'), where('active', '==', true), limit(100))
     );
-    const wholesalers = await Promise.all(
-      snap.docs.map(async (d) => {
-        const raw = d.data() as Record<string, unknown>;
-        const ownerUid = String(raw.ownerUid || d.id);
-        let catalog: WholesalerCatalogItem[] = [];
-        try {
-          const catSnap = await getDocs(
-            query(
-              collection(db, 'wholesalers', ownerUid, 'catalog'),
-              where('active', '==', true),
-              limit(200)
-            )
-          );
-          catalog = catSnap.docs.map((cDoc) => {
-            const c = cDoc.data() as Record<string, unknown>;
-            return {
-              id: String(c.id || cDoc.id),
-              ownerUid: String(c.ownerUid || ownerUid),
-              name: String(c.name || ''),
-              categoryName: typeof c.categoryName === 'string' ? c.categoryName : '',
-              salePrice: Number(c.salePrice) || 0,
-              stockQty: Number(c.stockQty) || 0,
-              trackInventory: Boolean(c.trackInventory),
-              active: Boolean(c.active),
-              updatedAt: normalizeTimestampField(c.updatedAt),
-            };
-          });
-        } catch (catErr) {
-          console.warn(`Could not load catalog for wholesaler ${ownerUid}:`, catErr);
-        }
-        return {
-          ownerUid,
-          businessName: String(raw.businessName || ''),
-          phone: typeof raw.phone === 'string' ? raw.phone : '',
-          address: String(raw.address || ''),
-          active: Boolean(raw.active),
-          updatedAt: normalizeTimestampField(raw.updatedAt),
-          catalog,
-        };
-      })
-    );
-    return wholesalers;
+    return snap.docs.map((d) => {
+      const raw = d.data() as Record<string, unknown>;
+      const ownerUid = String(raw.ownerUid || d.id);
+      return {
+        ownerUid,
+        businessName: String(raw.businessName || ''),
+        phone: typeof raw.phone === 'string' ? raw.phone : '',
+        address: String(raw.address || ''),
+        active: Boolean(raw.active),
+        updatedAt: normalizeTimestampField(raw.updatedAt),
+        catalog: [],
+      };
+    });
   } catch (err) {
     handleFirestoreError(err, OperationType.LIST, 'wholesalers');
+  }
+}
+
+export async function fetchWholesalerCatalog(sellerUid: string): Promise<WholesalerCatalogItem[]> {
+  const path = `wholesalers/${sellerUid}/catalog`;
+  try {
+    const catSnap = await getDocs(
+      query(
+        collection(db, 'wholesalers', sellerUid, 'catalog'),
+        where('active', '==', true),
+        limit(200)
+      )
+    );
+    return catSnap.docs
+      .map((cDoc) => {
+        const c = cDoc.data() as Record<string, unknown>;
+        return {
+          id: String(c.id || cDoc.id),
+          ownerUid: String(c.ownerUid || sellerUid),
+          name: String(c.name || ''),
+          categoryName: typeof c.categoryName === 'string' ? c.categoryName : '',
+          salePrice: Number(c.salePrice) || 0,
+          discountPercent: Math.min(100, Math.max(0, Number(c.discountPercent) || 0)),
+          stockQty: Number(c.stockQty) || 0,
+          trackInventory: Boolean(c.trackInventory),
+          active: Boolean(c.active),
+          updatedAt: normalizeTimestampField(c.updatedAt),
+        };
+      })
+      .filter((item) => item.ownerUid === sellerUid && item.active);
+  } catch (err) {
+    handleFirestoreError(err, OperationType.LIST, path);
   }
 }
 

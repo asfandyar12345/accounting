@@ -3,11 +3,12 @@ import type { OutboxMutation, SyncConflict, WorkspaceSnapshot } from '../types/a
 const DB_NAME = 'ledgercore_offline_db';
 const DB_VERSION = 1;
 const STORE_KV = 'kv';
-const SNAPSHOT_KEY = 'workspace_snapshot_v1';
-const OUTBOX_KEY = 'outbox_queue_v1';
-const CONFLICTS_KEY = 'sync_conflicts_v1';
 const DEVICE_ID_KEY = 'ledgercore_device_id';
-const PROVISIONAL_SEQ_KEY = 'ledgercore_provisional_seq';
+
+function scopedKey(prefix: string, scopeId: string): string {
+  const safeScope = scopeId.replace(/[^a-zA-Z0-9_-]/g, '_') || 'sandbox';
+  return `${prefix}_v2_${safeScope}`;
+}
 
 function openDb(): Promise<IDBDatabase | null> {
   if (typeof indexedDB === 'undefined') return Promise.resolve(null);
@@ -78,39 +79,40 @@ export function getDeviceId(): string {
   }
 }
 
-export function nextProvisionalDocNumber(prefix: string): string {
+export function nextProvisionalDocNumber(prefix: string, scopeId = 'sandbox'): string {
   const deviceId = getDeviceId();
+  const seqKey = scopedKey('ledgercore_provisional_seq', scopeId);
   let seq = 1;
   try {
-    const prev = Number(localStorage.getItem(PROVISIONAL_SEQ_KEY) || '0');
+    const prev = Number(localStorage.getItem(seqKey) || '0');
     seq = prev + 1;
-    localStorage.setItem(PROVISIONAL_SEQ_KEY, String(seq));
+    localStorage.setItem(seqKey, String(seq));
   } catch {
     seq = Math.floor(Date.now() % 10000);
   }
   return `OFF-${prefix}-${deviceId}-${String(seq).padStart(4, '0')}`;
 }
 
-export async function loadLocalSnapshot(): Promise<WorkspaceSnapshot | null> {
-  return idbGet<WorkspaceSnapshot>(SNAPSHOT_KEY);
+export async function loadLocalSnapshot(scopeId: string): Promise<WorkspaceSnapshot | null> {
+  return idbGet<WorkspaceSnapshot>(scopedKey('workspace_snapshot', scopeId));
 }
 
-export async function saveLocalSnapshot(snapshot: WorkspaceSnapshot): Promise<void> {
-  return idbSet(SNAPSHOT_KEY, snapshot);
+export async function saveLocalSnapshot(scopeId: string, snapshot: WorkspaceSnapshot): Promise<void> {
+  return idbSet(scopedKey('workspace_snapshot', scopeId), snapshot);
 }
 
-export async function loadOutbox(): Promise<OutboxMutation[]> {
-  return (await idbGet<OutboxMutation[]>(OUTBOX_KEY)) || [];
+export async function loadOutbox(scopeId: string): Promise<OutboxMutation[]> {
+  return (await idbGet<OutboxMutation[]>(scopedKey('outbox_queue', scopeId))) || [];
 }
 
-export async function saveOutbox(mutations: OutboxMutation[]): Promise<void> {
-  return idbSet(OUTBOX_KEY, mutations);
+export async function saveOutbox(scopeId: string, mutations: OutboxMutation[]): Promise<void> {
+  return idbSet(scopedKey('outbox_queue', scopeId), mutations);
 }
 
-export async function loadConflicts(): Promise<SyncConflict[]> {
-  return (await idbGet<SyncConflict[]>(CONFLICTS_KEY)) || [];
+export async function loadConflicts(scopeId: string): Promise<SyncConflict[]> {
+  return (await idbGet<SyncConflict[]>(scopedKey('sync_conflicts', scopeId))) || [];
 }
 
-export async function saveConflicts(conflicts: SyncConflict[]): Promise<void> {
-  return idbSet(CONFLICTS_KEY, conflicts);
+export async function saveConflicts(scopeId: string, conflicts: SyncConflict[]): Promise<void> {
+  return idbSet(scopedKey('sync_conflicts', scopeId), conflicts);
 }

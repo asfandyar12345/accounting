@@ -11,6 +11,7 @@ interface Props {
   placeholder?: string;
   required?: boolean;
   compact?: boolean;
+  allowCustom?: boolean;
   onTextChange: (text: string) => void;
   onSelectProduct: (product: Product) => void;
 }
@@ -23,6 +24,7 @@ export function ProductAutocomplete({
   placeholder = 'Type product name…',
   required = false,
   compact = false,
+  allowCustom = true,
   onTextChange,
   onSelectProduct,
 }: Props) {
@@ -144,7 +146,9 @@ export function ProductAutocomplete({
           >
             {suggestions.length === 0 ? (
               <li className="px-3 py-2 text-slate-500">
-                No matching products. Keep typing to use &quot;{value}&quot; as a custom item.
+                {allowCustom
+                  ? <>No matching products. Keep typing to use &quot;{value}&quot; as a custom item.</>
+                  : 'No matching products found for the selected seller.'}
               </li>
             ) : (
               suggestions.map((p, i) => {

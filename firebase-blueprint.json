@@ -14,6 +14,17 @@
       },
       "required": ["uid", "email", "displayName", "role", "active", "updatedAt"]
     },
+    "Tenant": {
+      "title": "Tenant",
+      "description": "Isolated business workspace owned by a single verified user account.",
+      "type": "object",
+      "properties": {
+        "ownerUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "businessName": { "type": "string", "minLength": 1, "maxLength": 140 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerUid", "businessName", "updatedAt"]
+    },
     "OrgSettings": {
       "title": "OrgSettings",
       "description": "Company configuration, currency, tax defaults, and document prefixes.",
@@ -294,6 +305,7 @@
         "name": { "type": "string", "minLength": 1, "maxLength": 140 },
         "categoryName": { "type": "string", "maxLength": 80 },
         "salePrice": { "type": "number" },
+        "discountPercent": { "type": "number" },
         "stockQty": { "type": "number" },
         "trackInventory": { "type": "boolean" },
         "active": { "type": "boolean" },
@@ -327,22 +339,23 @@
     }
   },
   "firestore": {
-    "/members/{memberId}": { "schema": { "$ref": "OrgMember" }, "description": "Workspace user profiles and RBAC roles." },
-    "/settings/{settingId}": { "schema": { "$ref": "OrgSettings" }, "description": "Business settings document." },
-    "/counters/{counterId}": { "schema": { "$ref": "Counter" }, "description": "Atomic sequential invoice, quote, bill, and journal counters." },
-    "/taxRates/{taxRateId}": { "schema": { "$ref": "TaxRate" }, "description": "Configured tax rates." },
-    "/categories/{categoryId}": { "schema": { "$ref": "ProductCategory" }, "description": "Product categories." },
-    "/products/{productId}": { "schema": { "$ref": "Product" }, "description": "Inventory catalog." },
-    "/stockAdjustments/{adjustmentId}": { "schema": { "$ref": "StockAdjustment" }, "description": "Immutable stock movement audit records." },
-    "/contacts/{contactId}": { "schema": { "$ref": "Contact" }, "description": "Customer and supplier directory." },
-    "/documents/{docId}": { "schema": { "$ref": "TradeDocument" }, "description": "Quotations, invoices, bills, and returns." },
-    "/payments/{paymentId}": { "schema": { "$ref": "Payment" }, "description": "Recorded payments received and paid." },
-    "/accounts/{accountId}": { "schema": { "$ref": "Account" }, "description": "Chart of Accounts." },
-    "/journalEntries/{entryId}": { "schema": { "$ref": "JournalEntry" }, "description": "Double-entry journal entries." },
-    "/auditLogs/{logId}": { "schema": { "$ref": "AuditLog" }, "description": "Immutable audit log entries." },
-    "/businessProfiles/{uid}": { "schema": { "$ref": "BusinessProfile" }, "description": "Private onboarding profile and pharmacist agreement." },
+    "/members/{memberId}": { "schema": { "$ref": "OrgMember" }, "description": "Private user account profile (owner-only)." },
+    "/tenants/{ownerUid}": { "schema": { "$ref": "Tenant" }, "description": "Isolated tenant business root owned by a single user." },
+    "/tenants/{ownerUid}/settings/{settingId}": { "schema": { "$ref": "OrgSettings" }, "description": "Tenant-private business settings document." },
+    "/tenants/{ownerUid}/counters/{counterId}": { "schema": { "$ref": "Counter" }, "description": "Tenant-private atomic sequential document counters." },
+    "/tenants/{ownerUid}/taxRates/{taxRateId}": { "schema": { "$ref": "TaxRate" }, "description": "Tenant-private configured tax rates." },
+    "/tenants/{ownerUid}/categories/{categoryId}": { "schema": { "$ref": "ProductCategory" }, "description": "Tenant-private product categories." },
+    "/tenants/{ownerUid}/products/{productId}": { "schema": { "$ref": "Product" }, "description": "Tenant-private inventory catalog (includes costPrice)." },
+    "/tenants/{ownerUid}/stockAdjustments/{adjustmentId}": { "schema": { "$ref": "StockAdjustment" }, "description": "Tenant-private immutable stock movement records." },
+    "/tenants/{ownerUid}/contacts/{contactId}": { "schema": { "$ref": "Contact" }, "description": "Tenant-private customer and supplier directory." },
+    "/tenants/{ownerUid}/documents/{docId}": { "schema": { "$ref": "TradeDocument" }, "description": "Tenant-private quotations, invoices, bills, and returns." },
+    "/tenants/{ownerUid}/payments/{paymentId}": { "schema": { "$ref": "Payment" }, "description": "Tenant-private recorded payments." },
+    "/tenants/{ownerUid}/accounts/{accountId}": { "schema": { "$ref": "Account" }, "description": "Tenant-private Chart of Accounts." },
+    "/tenants/{ownerUid}/journalEntries/{entryId}": { "schema": { "$ref": "JournalEntry" }, "description": "Tenant-private double-entry journal entries." },
+    "/tenants/{ownerUid}/auditLogs/{logId}": { "schema": { "$ref": "AuditLog" }, "description": "Tenant-private immutable audit log entries." },
+    "/businessProfiles/{uid}": { "schema": { "$ref": "BusinessProfile" }, "description": "Private onboarding profile and pharmacist agreement (owner-only)." },
     "/wholesalers/{wholesalerId}": { "schema": { "$ref": "Wholesaler" }, "description": "Opted-in online/wholesaler business directory." },
-    "/wholesalers/{wholesalerId}/catalog/{productId}": { "schema": { "$ref": "WholesalerCatalogItem" }, "description": "Sellable inventory items published by each wholesaler." },
-    "/onlineOrders/{orderId}": { "schema": { "$ref": "OnlineOrder" }, "description": "Online medical orders between buyers and wholesalers." }
+    "/wholesalers/{wholesalerId}/catalog/{productId}": { "schema": { "$ref": "WholesalerCatalogItem" }, "description": "Publicly orderable inventory items published strictly by each seller (no costPrice)." },
+    "/onlineOrders/{orderId}": { "schema": { "$ref": "OnlineOrder" }, "description": "Online medical orders visible strictly to buyer and chosen seller." }
   }
 }

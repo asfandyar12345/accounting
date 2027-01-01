@@ -12,7 +12,6 @@ import {
 } from '../lib/accountingEngine';
 import {
   auth,
-  BOOTSTRAPPED_ADMIN_EMAIL,
   db,
   signInWithGooglePopup,
   signOutAccount,
@@ -20,9 +19,12 @@ import {
 } from '../lib/firebase';
 import {
   createOnlineOrderRemote,
+  ensureTenantDocument,
+  ensureWholesalerDocument,
   fetchBusinessProfile,
   fetchOnlineOrdersForUser,
-  fetchWholesalersWithCatalog,
+  fetchWholesalerCatalog,
+  fetchWholesalersDirectory,
   flushOutboxQueue,
   pullWorkspaceFromFirestore,
   saveBusinessProfileRemote,
@@ -65,6 +67,7 @@ import {
   type TradeDocument,
   type UserRole,
   type Wholesaler,
+  type WholesalerCatalogItem,
   type WorkspaceSnapshot,
 } from '../types/accounting';
 
@@ -114,6 +117,7 @@ interface LedgerContextValue {
     isLicensedPharmacist: boolean;
   }) => Promise<boolean>;
   refreshWholesalers: () => Promise<void>;
+  loadSellerCatalog: (sellerUid: string) => Promise<WholesalerCatalogItem[]>;
   submitOnlineOrder: (input: {
     wholesaler: Wholesaler;
     buyerBusinessName: string;
@@ -159,7 +163,7 @@ export function LedgerProvider({ children }: { children: React.ReactNode }) {
   const [mode, setMode] = useState<WorkspaceMode>('unselected');
   const [authReady, setAuthReady] = useState(false);
   const [user, setUser] = useState<User | null>(null);
-  const [cloudRole, setCloudRole] = useState<UserRole>('Viewer');
+  const [cloudRole, setCloudRole] = useState<UserRole>('Admin');
   const [sandboxRole, setSandboxRoleState] = useState<UserRole>('Admin');
   const [data, setData] = useState<WorkspaceSnapshot>(() => buildEmptyWorkspace());
   const [networkOnline, setNetworkOnline] = useState<boolean>(
@@ -176,6 +180,8 @@ export function LedgerProvider({ children }: { children: React.ReactNode }) {
   const role: UserRole = mode === 'cloud' ? cloudRole : sandboxRole;
   const permissions = useMemo(() => ROLE_PERMISSIONS[role], [role]);
   const actorUid = mode === 'cloud' && user ? user.uid : 'local-sandbox';
+  const storageScope = mode === 'cloud' && user ? user.uid : mode === 'sandbox' ? 'sandbox' : null;
+  const hydratedScopeRef = useRef<string | null>(null);
 
   const dataRef = useRef(data);
   dataRef.current = data;
@@ -196,24 +202,9 @@ export function LedgerProvider({ children }: { children: React.ReactNode }) {
     setToasts((prev) => prev.filter((t) => t.id !== id));
   }, []);
 
-  // Load local offline snapshot & queues on mount
+  // Check Firestore reachability on mount (never loads another user's local cache)
   useEffect(() => {
-    let active = true;
-    (async () => {
-      const [localSnap, localOutbox, localConflicts] = await Promise.all([
-        loadLocalSnapshot(),
-        loadOutbox(),
-        loadConflicts(),
-      ]);
-      if (!active) return;
-      if (localSnap) setData(localSnap);
-      if (localOutbox.length) setOutbox(localOutbox);
-      if (localConflicts.length) setConflicts(localConflicts);
-      testFirestoreConnection();
-    })();
-    return () => {
-      active = false;
-    };
+    testFirestoreConnection();
   }, []);
 
   // Network listeners
@@ -228,71 +219,100 @@ export function LedgerProvider({ children }: { children: React.ReactNode }) {
     };
   }, []);
 
-  // Persist changes locally to IndexedDB whenever data/outbox/conflicts change
+  // Persist changes locally to user-scoped IndexedDB ONLY when that exact user's scope is hydrated
   useEffect(() => {
-    if (mode !== 'unselected') saveLocalSnapshot(data);
-  }, [data, mode]);
+    if (storageScope && hydratedScopeRef.current === storageScope) {
+      saveLocalSnapshot(storageScope, data);
+    }
+  }, [data, storageScope]);
 
   useEffect(() => {
-    saveOutbox(outbox);
-  }, [outbox]);
+    if (storageScope && hydratedScopeRef.current === storageScope) {
+      saveOutbox(storageScope, outbox);
+    }
+  }, [outbox, storageScope]);
 
   useEffect(() => {
-    saveConflicts(conflicts);
-  }, [conflicts]);
+    if (storageScope && hydratedScopeRef.current === storageScope) {
+      saveConflicts(storageScope, conflicts);
+    }
+  }, [conflicts, storageScope]);
 
-  // Auth gate & Firestore role bootstrap
+  // Auth gate & strict per-user tenant workspace bootstrap
   useEffect(() => {
     const unsub = onAuthStateChanged(auth, async (fbUser) => {
-      setUser(fbUser);
       if (!fbUser) {
+        setUser(null);
         setAuthReady(true);
         return;
       }
 
+      // Immediately wipe any previous user's in-memory state before loading this user's tenant
+      hydratedScopeRef.current = null;
+      const emptyForUser = buildEmptyWorkspace(fbUser.uid);
+      setData(emptyForUser);
+      setOutbox([]);
+      setConflicts([]);
+      setLastSyncedAt(null);
+      setUser(fbUser);
+      setCloudRole('Admin');
+      setMode('cloud');
+
       try {
-        const isBootAdmin =
-          fbUser.emailVerified && fbUser.email?.toLowerCase() === BOOTSTRAPPED_ADMIN_EMAIL.toLowerCase();
+        // Load ONLY this user's scoped local IndexedDB cache first
+        const [localSnap, localOutbox, localConflicts] = await Promise.all([
+          loadLocalSnapshot(fbUser.uid),
+          loadOutbox(fbUser.uid),
+          loadConflicts(fbUser.uid),
+        ]);
+        const baseFallback = localSnap || emptyForUser;
+        if (localSnap) setData(localSnap);
+        setOutbox(localOutbox);
+        setConflicts(localConflicts);
+
+        // Ensure owner's private member profile and tenant root document exist
         const mRef = doc(db, 'members', fbUser.uid);
         const mSnap = await getDoc(mRef);
-        let resolvedRole: UserRole = isBootAdmin ? 'Admin' : 'Viewer';
-
-        if (mSnap.exists()) {
-          const m = mSnap.data() as OrgMember;
-          resolvedRole = isBootAdmin ? 'Admin' : m.role;
-        } else if (fbUser.emailVerified && fbUser.email) {
+        if (!mSnap.exists() && fbUser.emailVerified && fbUser.email) {
           await setDoc(mRef, {
             uid: fbUser.uid,
             email: fbUser.email,
             displayName: fbUser.displayName || fbUser.email.split('@')[0],
-            role: resolvedRole,
+            role: 'Admin',
             active: true,
             updatedAt: serverTimestamp(),
           });
         }
 
-        setCloudRole(resolvedRole);
-        setMode('cloud');
-        const [pulled, profile, wholesalers, onlineOrders] = await Promise.all([
-          pullWorkspaceFromFirestore(
-            dataRef.current,
-            resolvedRole === 'Admin',
-            resolvedRole === 'Admin' || resolvedRole === 'Accountant'
-          ),
-          fetchBusinessProfile(fbUser.uid).catch(() => null),
-          fetchWholesalersWithCatalog().catch(() => [] as Wholesaler[]),
+        const profile = await fetchBusinessProfile(fbUser.uid).catch(() => null);
+        await ensureTenantDocument(
+          fbUser.uid,
+          profile?.businessName || baseFallback.settings.businessName || fbUser.displayName || 'My Business'
+        );
+        if (profile?.isOnlineWholesaler) {
+          await ensureWholesalerDocument(profile).catch(() => {});
+        }
+
+        const [pulled, wholesalers, onlineOrders] = await Promise.all([
+          pullWorkspaceFromFirestore(fbUser.uid, baseFallback),
+          fetchWholesalersDirectory().catch(() => [] as Wholesaler[]),
           fetchOnlineOrdersForUser(fbUser.uid).catch(() => [] as OnlineOrder[]),
         ]);
+
+        // Confirm user hasn't switched accounts mid-flight
+        if (auth.currentUser?.uid !== fbUser.uid) return;
+
+        hydratedScopeRef.current = fbUser.uid;
         setData({
           ...pulled,
-          businessProfile: profile || dataRef.current.businessProfile,
+          businessProfile: profile || undefined,
           wholesalers,
           onlineOrders,
         });
         setLastSyncedAt(new Date().toISOString());
       } catch (err) {
-        console.warn('Cloud bootstrap fell back to local offline cache:', err);
-        setMode('cloud');
+        console.warn('Cloud bootstrap fell back to this user\'s local offline cache:', err);
+        hydratedScopeRef.current = fbUser.uid;
       } finally {
         setAuthReady(true);
       }
@@ -356,18 +376,22 @@ export function LedgerProvider({ children }: { children: React.ReactNode }) {
       }
 
       const [pulled, wholesalers, onlineOrders] = await Promise.all([
-        pullWorkspaceFromFirestore(
-          dataRef.current,
-          cloudRole === 'Admin',
-          cloudRole === 'Admin' || cloudRole === 'Accountant'
-        ),
-        fetchWholesalersWithCatalog().catch(() => dataRef.current.wholesalers || []),
+        pullWorkspaceFromFirestore(user.uid, dataRef.current),
+        fetchWholesalersDirectory().catch(() => dataRef.current.wholesalers || []),
         fetchOnlineOrdersForUser(user.uid).catch(() => dataRef.current.onlineOrders || []),
       ]);
+      // Preserve any already-fetched per-seller catalog metadata
+      const existingCatalogMap = new Map(
+        (dataRef.current.wholesalers || []).map((w) => [w.ownerUid, w.catalog || []])
+      );
+      const mergedWholesalers = wholesalers.map((w) => ({
+        ...w,
+        catalog: existingCatalogMap.get(w.ownerUid) || [],
+      }));
       setData({
         ...pulled,
         businessProfile: dataRef.current.businessProfile,
-        wholesalers,
+        wholesalers: mergedWholesalers,
         onlineOrders,
       });
       setLastSyncedAt(new Date().toISOString());
@@ -378,7 +402,7 @@ export function LedgerProvider({ children }: { children: React.ReactNode }) {
         pushToast(
           'success',
           flushResult.syncedCount > 0
-            ? `Synced ${flushResult.syncedCount} change(s) to Cloud Firestore.`
+            ? `Synced ${flushResult.syncedCount} change(s) to your private Cloud workspace.`
             : 'Workspace is up to date.'
         );
       }
@@ -387,7 +411,7 @@ export function LedgerProvider({ children }: { children: React.ReactNode }) {
     } finally {
       setIsSyncing(false);
     }
-  }, [mode, user, isOnline, isSyncing, cloudRole, pushToast]);
+  }, [mode, user, isOnline, isSyncing, pushToast]);
 
   // Auto-flush when coming back online in cloud mode
   useEffect(() => {
@@ -423,7 +447,7 @@ export function LedgerProvider({ children }: { children: React.ReactNode }) {
   const allocateLocalDocNumber = useCallback(
     (counterId: string, prefix: string): string => {
       if (!isOnline && mode === 'cloud') {
-        return nextProvisionalDocNumber(prefix);
+        return nextProvisionalDocNumber(prefix, storageScope || 'cloud');
       }
       const existing = dataRef.current.counters.find((c) => c.id === counterId);
       const seq = existing ? existing.nextSeq : 1;
@@ -442,17 +466,30 @@ export function LedgerProvider({ children }: { children: React.ReactNode }) {
       const year = new Date().getFullYear();
       return `${prefix}-${year}-${String(seq).padStart(4, '0')}`;
     },
-    [isOnline, mode, actorUid, enqueueMutation]
+    [isOnline, mode, actorUid, storageScope, enqueueMutation]
   );
 
   const enterSandboxMode = useCallback(
-    (loadSample = true) => {
+    async (loadSample = true) => {
+      hydratedScopeRef.current = null;
       setMode('sandbox');
       setSandboxRoleState('Admin');
-      if (loadSample && dataRef.current.products.length === 0 && dataRef.current.documents.length === 0) {
+      const [localSnap, localOutbox, localConflicts] = await Promise.all([
+        loadLocalSnapshot('sandbox'),
+        loadOutbox('sandbox'),
+        loadConflicts('sandbox'),
+      ]);
+      hydratedScopeRef.current = 'sandbox';
+      setOutbox(localOutbox);
+      setConflicts(localConflicts);
+      if (localSnap) {
+        setData(localSnap);
+      } else if (loadSample) {
         const sample = buildSampleWorkspace('local-sandbox');
         setData(sample);
         pushToast('success', 'Loaded sample business dataset locally in IndexedDB.');
+      } else {
+        setData(buildEmptyWorkspace('local-sandbox'));
       }
     },
     [pushToast]
@@ -468,9 +505,14 @@ export function LedgerProvider({ children }: { children: React.ReactNode }) {
   }, [pushToast]);
 
   const signOutWorkspace = useCallback(async () => {
+    hydratedScopeRef.current = null;
     if (mode === 'cloud') await signOutAccount();
     setMode('unselected');
     setUser(null);
+    setData(buildEmptyWorkspace());
+    setOutbox([]);
+    setConflicts([]);
+    setLastSyncedAt(null);
   }, [mode]);
 
   const loadSampleData = useCallback(() => {
@@ -682,7 +724,7 @@ export function LedgerProvider({ children }: { children: React.ReactNode }) {
     }
     try {
       const [wholesalers, onlineOrders] = await Promise.all([
-        fetchWholesalersWithCatalog(),
+        fetchWholesalersDirectory(),
         user ? fetchOnlineOrdersForUser(user.uid) : Promise.resolve(dataRef.current.onlineOrders || []),
       ]);
       setData((prev) => ({
@@ -690,11 +732,37 @@ export function LedgerProvider({ children }: { children: React.ReactNode }) {
         wholesalers,
         onlineOrders,
       }));
-      pushToast('success', 'Wholesaler directory and orders refreshed.');
+      pushToast('success', 'Seller directory and orders refreshed.');
     } catch (err) {
-      pushToast('error', err instanceof Error ? err.message : 'Unable to refresh wholesalers.');
+      pushToast('error', err instanceof Error ? err.message : 'Unable to refresh sellers.');
     }
   }, [mode, isOnline, user, pushToast]);
+
+  const loadSellerCatalog = useCallback(
+    async (sellerUid: string): Promise<WholesalerCatalogItem[]> => {
+      if (!sellerUid) return [];
+      // Own business products are read directly from this tenant's live products
+      if (sellerUid === actorUid) return [];
+      if (mode !== 'cloud' || !isOnline) {
+        const existing = (dataRef.current.wholesalers || []).find((w) => w.ownerUid === sellerUid);
+        return (existing?.catalog || []).filter((c) => c.ownerUid === sellerUid && c.active);
+      }
+      try {
+        const items = await fetchWholesalerCatalog(sellerUid);
+        setData((prev) => ({
+          ...prev,
+          wholesalers: (prev.wholesalers || []).map((w) =>
+            w.ownerUid === sellerUid ? { ...w, catalog: items } : w
+          ),
+        }));
+        return items;
+      } catch (err) {
+        pushToast('error', err instanceof Error ? err.message : 'Unable to load seller products.');
+        return [];
+      }
+    },
+    [actorUid, mode, isOnline, pushToast]
+  );
 
   const submitOnlineOrder = useCallback(
     async (input: {
@@ -1244,24 +1312,10 @@ export function LedgerProvider({ children }: { children: React.ReactNode }) {
   );
 
   const updateMemberRole = useCallback(
-    async (targetUid: string, nextRole: UserRole, active: boolean) => {
-      if (mode !== 'cloud') return;
-      try {
-        await setDoc(
-          doc(db, 'members', targetUid),
-          { role: nextRole, active, updatedAt: serverTimestamp() },
-          { merge: true }
-        );
-        setData((prev) => ({
-          ...prev,
-          members: prev.members.map((m) => (m.uid === targetUid ? { ...m, role: nextRole, active } : m)),
-        }));
-        pushToast('success', `Updated member role to ${nextRole}.`);
-      } catch (err) {
-        pushToast('error', err instanceof Error ? err.message : 'Unable to update member role.');
-      }
+    async (_targetUid: string, _nextRole: UserRole, _active: boolean) => {
+      pushToast('info', 'Each account owns its own isolated business workspace.');
     },
-    [mode, pushToast]
+    [pushToast]
   );
 
   const value: LedgerContextValue = {
@@ -1293,6 +1347,7 @@ export function LedgerProvider({ children }: { children: React.ReactNode }) {
     updateSettings,
     saveBusinessProfile,
     refreshWholesalers,
+    loadSellerCatalog,
     submitOnlineOrder,
     updateOnlineOrderStatus,
     saveTaxRate,

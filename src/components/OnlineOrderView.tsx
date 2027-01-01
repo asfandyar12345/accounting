@@ -11,7 +11,7 @@ import {
   Trash2,
   X,
 } from 'lucide-react';
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { useLedger } from '../context/LedgerContext';
 import { formatCurrency, round2 } from '../lib/accountingEngine';
 import type {
@@ -84,6 +84,7 @@ export function OnlineOrderView() {
     actorUid,
     mode,
     refreshWholesalers,
+    loadSellerCatalog,
     submitOnlineOrder,
     updateOnlineOrderStatus,
   } = useLedger();
@@ -126,7 +127,15 @@ export function OnlineOrderView() {
   const [notes, setNotes] = useState('');
   const [submitting, setSubmitting] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
+  const [loadingCatalog, setLoadingCatalog] = useState(false);
   const [lastOrder, setLastOrder] = useState<OnlineOrder | null>(null);
+
+  // Sync buyer details strictly to the currently authenticated user's profile
+  useEffect(() => {
+    setBuyerBusinessName(profile?.businessName || data.settings.businessName || '');
+    setBuyerPhone(profile?.phone || data.settings.phone || '');
+    setBuyerAddress(profile?.address || data.settings.address || '');
+  }, [profile?.uid, profile?.businessName, profile?.phone, profile?.address, data.settings.businessName, data.settings.phone, data.settings.address]);
 
   const effectiveSelectedUid = wholesalers.some((w) => w.ownerUid === selectedWholesalerUid)
     ? selectedWholesalerUid
@@ -135,45 +144,66 @@ export function OnlineOrderView() {
   const selectedWholesaler = wholesalers.find((w) => w.ownerUid === effectiveSelectedUid) || null;
   const isSelfSelected = selectedWholesaler?.ownerUid === actorUid;
 
-  // Map selected wholesaler's inventory (or user's live inventory when self-selected) into Product[] for autocomplete
+  // Fetch ONLY the chosen seller's published catalog whenever selection changes
+  useEffect(() => {
+    if (!effectiveSelectedUid || effectiveSelectedUid === actorUid) {
+      setLoadingCatalog(false);
+      return;
+    }
+    let cancelled = false;
+    setLoadingCatalog(true);
+    loadSellerCatalog(effectiveSelectedUid).finally(() => {
+      if (!cancelled) setLoadingCatalog(false);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [effectiveSelectedUid, actorUid, loadSellerCatalog]);
+
+  // Map strictly the selected seller's products (or own live inventory ONLY when self-selected)
   const catalogProducts = useMemo<Product[]>(() => {
     if (!selectedWholesaler) return [];
     if (isSelfSelected) {
       return data.products;
     }
-    return (selectedWholesaler.catalog || []).map((c) => ({
-      id: c.id,
-      sku: '',
-      name: c.name,
-      categoryId: '',
-      categoryName: c.categoryName || '',
-      unit: '',
-      costPrice: 0,
-      salePrice: Number(c.salePrice) || 0,
-      discountPercent: Math.min(100, Math.max(0, Number(c.discountPercent) || 0)),
-      stockQty: Number(c.stockQty) || 0,
-      reorderLevel: 0,
-      trackInventory: Boolean(c.trackInventory),
-      version: 1,
-      updatedAt: c.updatedAt,
-      updatedBy: c.ownerUid,
-    }));
+    return (selectedWholesaler.catalog || [])
+      .filter((c) => c.ownerUid === selectedWholesaler.ownerUid && c.active)
+      .map((c) => ({
+        id: c.id,
+        sku: '',
+        name: c.name,
+        categoryId: '',
+        categoryName: c.categoryName || '',
+        unit: '',
+        costPrice: 0,
+        salePrice: Number(c.salePrice) || 0,
+        discountPercent: Math.min(100, Math.max(0, Number(c.discountPercent) || 0)),
+        stockQty: Number(c.stockQty) || 0,
+        reorderLevel: 0,
+        trackInventory: Boolean(c.trackInventory),
+        version: 1,
+        updatedAt: c.updatedAt,
+        updatedBy: c.ownerUid,
+      }));
   }, [selectedWholesaler, isSelfSelected, data.products]);
 
   const computedSummary = useMemo(() => {
+    const allowedIds = new Set(catalogProducts.map((p) => p.id));
     let grossTotal = 0;
     let discountTotal = 0;
     let orderTotal = 0;
+    let hasUnmatchedLines = false;
     const validItems: OnlineOrderItem[] = [];
 
     for (const line of orderLines) {
       const { qty, price, discPct, gross, discount, lineTotal } = computeLineAmounts(line);
-      grossTotal += gross;
-      discountTotal += discount;
-      orderTotal += lineTotal;
-      if (line.name.trim() && qty > 0) {
+      const belongsToSeller = Boolean(line.productId && allowedIds.has(line.productId));
+      if (belongsToSeller && qty > 0) {
+        grossTotal += gross;
+        discountTotal += discount;
+        orderTotal += lineTotal;
         validItems.push({
-          productId: line.productId || `custom-${line.id}`,
+          productId: line.productId as string,
           name: line.name.trim(),
           quantity: qty,
           salePrice: price,
@@ -181,6 +211,8 @@ export function OnlineOrderView() {
           discount,
           lineTotal,
         });
+      } else if (line.name.trim()) {
+        hasUnmatchedLines = true;
       }
     }
 
@@ -189,8 +221,9 @@ export function OnlineOrderView() {
       discountTotal: round2(discountTotal),
       orderTotal: round2(orderTotal),
       validItems,
+      hasUnmatchedLines,
     };
-  }, [orderLines]);
+  }, [orderLines, catalogProducts]);
 
   const sentOrders = useMemo(
     () => (data.onlineOrders || []).filter((o) => o.buyerUid === actorUid),
@@ -212,6 +245,14 @@ export function OnlineOrderView() {
     setRefreshing(true);
     try {
       await refreshWholesalers();
+      if (effectiveSelectedUid && effectiveSelectedUid !== actorUid) {
+        setLoadingCatalog(true);
+        try {
+          await loadSellerCatalog(effectiveSelectedUid);
+        } finally {
+          setLoadingCatalog(false);
+        }
+      }
     } finally {
       setRefreshing(false);
     }
@@ -413,16 +454,22 @@ export function OnlineOrderView() {
             <form onSubmit={handleSubmitOrder} className="space-y-6">
               <div className="bg-white border border-slate-200 rounded-xl p-4 sm:p-6 space-y-4">
                 <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-                  <div className="flex items-center gap-2">
-                    <Package className="w-4 h-4 text-slate-500" />
-                    <h2 className="text-sm font-semibold text-slate-900">
+                  <div className="flex items-center gap-2 flex-wrap min-w-0">
+                    <Package className="w-4 h-4 text-slate-500 shrink-0" />
+                    <h2 className="text-sm font-semibold text-slate-900 truncate">
                       {selectedWholesaler.businessName} — Products
                     </h2>
+                    <span className="text-xs text-slate-500">
+                      {loadingCatalog
+                        ? 'Loading seller catalog…'
+                        : `${catalogProducts.length} available`}
+                    </span>
                   </div>
                   <button
                     type="button"
                     onClick={addOrderLine}
-                    className="text-xs font-medium text-teal-700 hover:text-teal-800 inline-flex items-center gap-1 self-start sm:self-auto"
+                    disabled={loadingCatalog || (!isSelfSelected && catalogProducts.length === 0)}
+                    className="text-xs font-medium text-teal-700 hover:text-teal-800 inline-flex items-center gap-1 self-start sm:self-auto disabled:opacity-50"
                   >
                     <Plus className="w-3.5 h-3.5" />
                     Add Product
@@ -455,7 +502,11 @@ export function OnlineOrderView() {
                         {orderLines.length === 0 ? (
                           <tr>
                             <td colSpan={6} className="py-5 px-2 text-center text-[11px] text-slate-500">
-                              No products added yet. Tap &quot;Add Product&quot; to begin.
+                              {loadingCatalog
+                                ? 'Loading products for this seller…'
+                                : catalogProducts.length === 0
+                                ? 'This seller has no published products yet.'
+                                : 'No products added yet. Tap "Add Product" to select from this seller.'}
                             </td>
                           </tr>
                         ) : (
@@ -466,11 +517,12 @@ export function OnlineOrderView() {
                                 <td className="p-0 border-r border-slate-300 align-middle">
                                   <ProductAutocomplete
                                     compact
+                                    allowCustom={false}
                                     value={line.name}
                                     products={catalogProducts}
                                     mode="sales"
                                     currency={currency}
-                                    placeholder="Product…"
+                                    placeholder="Select…"
                                     onTextChange={(text) =>
                                       updateOrderLine(idx, {
                                         name: text,
@@ -576,7 +628,11 @@ export function OnlineOrderView() {
                         {orderLines.length === 0 ? (
                           <tr>
                             <td colSpan={6} className="py-8 px-4 text-center text-slate-500">
-                              No products added yet. Click &quot;Add Product&quot; to begin.
+                              {loadingCatalog
+                                ? 'Loading products for this seller…'
+                                : catalogProducts.length === 0
+                                ? 'This seller has no published products yet.'
+                                : 'No products added yet. Click "Add Product" to select from this seller.'}
                             </td>
                           </tr>
                         ) : (
@@ -586,11 +642,12 @@ export function OnlineOrderView() {
                               <tr key={line.id}>
                                 <td className="p-2 min-w-[200px] align-top">
                                   <ProductAutocomplete
+                                    allowCustom={false}
                                     value={line.name}
                                     products={catalogProducts}
                                     mode="sales"
                                     currency={currency}
-                                    placeholder="Type product name…"
+                                    placeholder="Select seller product…"
                                     onTextChange={(text) =>
                                       updateOrderLine(idx, {
                                         name: text,
@@ -765,6 +822,12 @@ export function OnlineOrderView() {
                         </span>
                       </div>
                     </div>
+
+                    {computedSummary.hasUnmatchedLines && (
+                      <p className="text-xs text-amber-700 bg-amber-50 border border-amber-200 rounded-lg px-2.5 py-2">
+                        Select products from the chosen seller&apos;s catalog list. Unmatched entries are excluded.
+                      </p>
+                    )}
 
                     <button
                       type="submit"
