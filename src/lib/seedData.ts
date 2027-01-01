@@ -43,7 +43,7 @@ export function buildEmptyWorkspace(actorUid = 'local-user'): WorkspaceSnapshot 
     phone: '+1-206-555-0148',
     email: 'billing@northstartrade.example',
     taxId: 'TAX-98-442109',
-    currency: 'USD',
+    currency: 'PKR',
     defaultTaxInclusive: false,
     invoicePrefix: 'INV',
     quotePrefix: 'QT',

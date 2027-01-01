@@ -11,13 +11,15 @@ import {
   Package,
   RefreshCw,
   Settings,
+  ShieldCheck,
   ShoppingCart,
   Truck,
   Users,
   X,
 } from 'lucide-react';
-import { useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { AccountingView } from './components/AccountingView';
+import { ApprovalsView } from './components/ApprovalsView';
 import { AuthGate } from './components/AuthGate';
 import { ContactsView } from './components/ContactsView';
 import { DashboardView } from './components/DashboardView';
@@ -58,10 +60,30 @@ function WorkspaceShell() {
     toasts,
     dismissToast,
     signOutWorkspace,
+    isPlatformAdmin,
+    approvalRequests,
   } = useLedger();
 
   const [section, setSection] = useState<AppSection>('dashboard');
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
+
+  const visibleNavItems = useMemo(
+    () =>
+      isPlatformAdmin
+        ? [
+            ...NAV_ITEMS.slice(0, NAV_ITEMS.length - 1),
+            { id: 'approvals' as AppSection, label: 'Approval', icon: ShieldCheck },
+            NAV_ITEMS[NAV_ITEMS.length - 1],
+          ]
+        : NAV_ITEMS,
+    [isPlatformAdmin]
+  );
+
+  useEffect(() => {
+    if (section === 'approvals' && !isPlatformAdmin) {
+      setSection('dashboard');
+    }
+  }, [section, isPlatformAdmin]);
 
   if (!authReady) {
     return (
@@ -79,8 +101,13 @@ function WorkspaceShell() {
     return <OnboardingForm />;
   }
 
-  const activeNav = NAV_ITEMS.find((n) => n.id === section) || NAV_ITEMS[0];
+  const activeNav = visibleNavItems.find((n) => n.id === section) || visibleNavItems[0];
   const pendingCount = outbox.filter((m) => m.status === 'pending').length;
+  const pendingApprovalsCount = isPlatformAdmin
+    ? approvalRequests.filter(
+        (w) => (w.approvalStatus || (w.active ? 'approved' : 'pending')) === 'pending'
+      ).length
+    : 0;
 
   const navigate = (next: AppSection) => {
     setSection(next);
@@ -101,7 +128,7 @@ function WorkspaceShell() {
         </div>
 
         <nav className="flex-1 p-3 space-y-0.5 overflow-y-auto">
-          {NAV_ITEMS.map((item) => {
+          {visibleNavItems.map((item) => {
             const Icon = item.icon;
             const active = section === item.id;
             return (
@@ -118,6 +145,11 @@ function WorkspaceShell() {
                   <Icon className="w-4 h-4 shrink-0" />
                   {item.label}
                 </span>
+                {item.id === 'approvals' && pendingApprovalsCount > 0 && (
+                  <span className="font-mono tabular-nums text-[11px] font-semibold text-amber-700">
+                    {pendingApprovalsCount}
+                  </span>
+                )}
                 {item.id === 'sync' && (conflicts.length > 0 || pendingCount > 0) && (
                   <span
                     className={`font-mono tabular-nums text-[11px] font-semibold ${
@@ -160,18 +192,25 @@ function WorkspaceShell() {
               </button>
             </div>
             <nav className="flex-1 p-3 space-y-0.5 overflow-y-auto">
-              {NAV_ITEMS.map((item) => {
+              {visibleNavItems.map((item) => {
                 const Icon = item.icon;
                 return (
                   <button
                     key={item.id}
                     onClick={() => navigate(item.id)}
-                    className={`w-full flex items-center gap-2.5 px-3 py-2.5 text-sm font-medium rounded-lg ${
+                    className={`w-full flex items-center justify-between gap-2.5 px-3 py-2.5 text-sm font-medium rounded-lg ${
                       section === item.id ? 'bg-teal-50 text-teal-800' : 'text-slate-600'
                     }`}
                   >
-                    <Icon className="w-4 h-4" />
-                    {item.label}
+                    <span className="flex items-center gap-2.5">
+                      <Icon className="w-4 h-4" />
+                      {item.label}
+                    </span>
+                    {item.id === 'approvals' && pendingApprovalsCount > 0 && (
+                      <span className="font-mono tabular-nums text-[11px] font-semibold text-amber-700">
+                        {pendingApprovalsCount}
+                      </span>
+                    )}
                   </button>
                 );
               })}
@@ -248,6 +287,7 @@ function WorkspaceShell() {
           {section === 'accounting' && <AccountingView />}
           {section === 'reports' && <ReportsView />}
           {section === 'sync' && <SyncView />}
+          {section === 'approvals' && isPlatformAdmin && <ApprovalsView />}
           {section === 'settings' && <SettingsView />}
         </main>
       </div>

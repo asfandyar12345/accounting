@@ -89,7 +89,7 @@ export function OnlineOrderView() {
     updateOnlineOrderStatus,
   } = useLedger();
 
-  const currency = data.settings.currency || 'USD';
+  const currency = data.settings.currency || 'PKR';
   const profile = data.businessProfile;
   const isWholesaler = Boolean(profile?.isOnlineWholesaler);
 

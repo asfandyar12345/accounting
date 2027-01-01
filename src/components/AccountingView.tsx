@@ -14,7 +14,7 @@ import type { AccountType } from '../types/accounting';
 
 export function AccountingView() {
   const { data, permissions, saveAccount, postManualJournal, voidJournalEntry } = useLedger();
-  const currency = data.settings.currency || 'USD';
+  const currency = data.settings.currency || 'PKR';
 
   const [tab, setTab] = useState<'coa' | 'journals' | 'ledger' | 'trial'>('coa');
   const [selectedAccountId, setSelectedAccountId] = useState(data.accounts[0]?.id || 'acc-1020');

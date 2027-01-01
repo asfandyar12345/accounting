@@ -161,17 +161,24 @@ export function OnboardingForm() {
           </div>
 
           <div className="pt-2 space-y-3.5 border-t border-slate-200">
-            <label className="flex items-start gap-3 cursor-pointer select-none pt-2">
-              <input
-                type="checkbox"
-                checked={isOnlineWholesaler}
-                onChange={(e) => setIsOnlineWholesaler(e.target.checked)}
-                className="mt-0.5 h-4 w-4 rounded border-slate-300 text-teal-700 focus:ring-teal-600"
-              />
-              <span className="text-sm text-slate-900 font-medium leading-snug">
-                I am online/whole seller
-              </span>
-            </label>
+            <div className="pt-2 space-y-1">
+              <label className="flex items-start gap-3 cursor-pointer select-none">
+                <input
+                  type="checkbox"
+                  checked={isOnlineWholesaler}
+                  onChange={(e) => setIsOnlineWholesaler(e.target.checked)}
+                  className="mt-0.5 h-4 w-4 rounded border-slate-300 text-teal-700 focus:ring-teal-600"
+                />
+                <span className="text-sm text-slate-900 font-medium leading-snug">
+                  I am online/whole seller
+                </span>
+              </label>
+              {isOnlineWholesaler && (
+                <p className="pl-7 text-xs text-slate-500">
+                  New wholesaler registrations remain pending until approved by the administrator.
+                </p>
+              )}
+            </div>
 
             <label className="flex items-start gap-3 cursor-pointer select-none">
               <input

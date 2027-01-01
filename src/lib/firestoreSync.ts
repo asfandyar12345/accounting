@@ -13,7 +13,7 @@ import {
   updateDoc,
   where,
 } from 'firebase/firestore';
-import { db, handleFirestoreError, OperationType } from './firebase';
+import { auth, BOOTSTRAPPED_ADMIN_EMAIL, db, handleFirestoreError, OperationType } from './firebase';
 import type {
   BusinessProfile,
   OnlineOrder,
@@ -23,6 +23,7 @@ import type {
   SyncCollection,
   SyncConflict,
   Wholesaler,
+  WholesalerApprovalStatus,
   WholesalerCatalogItem,
   WorkspaceSnapshot,
 } from '../types/accounting';
@@ -72,15 +73,56 @@ export async function ensureTenantDocument(ownerUid: string, businessName?: stri
   }
 }
 
+function stripUndefinedDeep(value: unknown): unknown {
+  if (Array.isArray(value)) {
+    return value.map((item) => stripUndefinedDeep(item)).filter((item) => item !== undefined);
+  }
+  if (value && typeof value === 'object') {
+    if (value instanceof Timestamp || Object.getPrototypeOf(value) !== Object.prototype) {
+      return value;
+    }
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+      if (v !== undefined && v !== null) {
+        out[k] = stripUndefinedDeep(v);
+      }
+    }
+    return out;
+  }
+  return value;
+}
+
 export function toFirestoreWritePayload(
   col: SyncCollection,
   payload: Record<string, unknown>,
   operation: 'create' | 'update',
   actorUid: string
 ): Record<string, unknown> {
-  const clean: Record<string, unknown> = {};
-  for (const [k, v] of Object.entries(payload)) {
-    if (v !== undefined) clean[k] = v;
+  const clean = stripUndefinedDeep(payload) as Record<string, unknown>;
+
+  if (col === 'products') {
+    if (operation === 'create') {
+      clean.sku = String(clean.sku || 'ITEM').trim().slice(0, 48) || 'ITEM';
+      clean.unit = String(clean.unit || 'pcs').trim().slice(0, 20) || 'pcs';
+      clean.categoryId = String(clean.categoryId || 'cat-general').trim().slice(0, 128) || 'cat-general';
+      clean.trackInventory = Boolean(clean.trackInventory);
+      clean.costPrice = Math.max(0, Number(clean.costPrice) || 0);
+      clean.salePrice = Math.max(0, Number(clean.salePrice) || 0);
+      clean.reorderLevel = Math.max(0, Number(clean.reorderLevel) || 0);
+      clean.stockQty = Number(clean.stockQty) || 0;
+    }
+    if ('name' in clean) {
+      clean.name = String(clean.name || '').trim().slice(0, 140);
+    }
+    if ('categoryName' in clean) {
+      clean.categoryName = String(clean.categoryName || '').trim().slice(0, 80);
+    }
+    if ('discountPercent' in clean) {
+      clean.discountPercent = Math.min(100, Math.max(0, Number(clean.discountPercent) || 0));
+    }
+    if ('version' in clean) {
+      clean.version = Math.max(1, Math.trunc(Number(clean.version) || 1));
+    }
   }
 
   if (
@@ -177,6 +219,32 @@ export async function flushOutboxQueue(
         continue;
       }
 
+      // Safely create or monotonically advance counters without triggering strict nextSeq > existing rule errors
+      if (mut.collection === 'counters') {
+        const counterSnap = await getDoc(ref);
+        const requestedNext = Math.max(1, Math.trunc(Number(mut.payload.nextSeq) || 2));
+        if (!counterSnap.exists()) {
+          await setDoc(ref, {
+            id: mut.docId,
+            prefix: String(mut.payload.prefix || mut.docId.toUpperCase()).trim().slice(0, 20) || 'DOC',
+            nextSeq: requestedNext,
+            updatedAt: serverTimestamp(),
+            updatedBy: actorUid,
+          });
+        } else {
+          const remoteNext = Math.max(1, Math.trunc(Number(counterSnap.data().nextSeq) || 1));
+          if (requestedNext > remoteNext) {
+            await updateDoc(ref, {
+              nextSeq: requestedNext,
+              updatedAt: serverTimestamp(),
+              updatedBy: actorUid,
+            });
+          }
+        }
+        syncedCount += 1;
+        continue;
+      }
+
       // Check version conflicts for versioned collections on update
       if (mut.operation === 'update' && typeof mut.baseVersion === 'number') {
         const remoteSnap = await getDoc(ref);
@@ -225,11 +293,23 @@ export async function flushOutboxQueue(
       if (mut.operation === 'create') {
         await setDoc(ref, writeData);
       } else {
-        await updateDoc(ref, writeData);
+        try {
+          await updateDoc(ref, writeData);
+        } catch (updateErr) {
+          const uMsg = updateErr instanceof Error ? updateErr.message : String(updateErr);
+          const hasFullProduct = mut.collection === 'products' && typeof mut.payload.name === 'string' && mut.payload.name.trim().length > 0;
+          if ((uMsg.includes('No document to update') || uMsg.includes('not-found')) && hasFullProduct) {
+            const createData = toFirestoreWritePayload(mut.collection, { ...mut.payload, id: mut.docId }, 'create', actorUid);
+            await setDoc(ref, createData);
+          } else {
+            throw updateErr;
+          }
+        }
       }
       syncedCount += 1;
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
+      console.error(`Outbox sync failed for ${mut.collection}/${mut.docId} (${mut.operation}):`, msg);
       if (msg.includes('Missing or insufficient permissions') || msg.includes('PERMISSION_DENIED')) {
         remaining.push({ ...mut, status: 'failed', attempts: mut.attempts + 1, lastError: 'Permission denied by Firestore rules' });
       } else {
@@ -357,23 +437,62 @@ export async function saveBusinessProfileRemote(profile: BusinessProfile): Promi
     handleFirestoreError(err, OperationType.WRITE, `businessProfiles/${profile.uid}`);
   }
 
+  const isAdmin =
+    Boolean(auth.currentUser?.emailVerified) &&
+    auth.currentUser?.email?.toLowerCase() === BOOTSTRAPPED_ADMIN_EMAIL.toLowerCase();
+
   try {
     const existingWholesaler = await getDoc(wholesalerRef);
+    const safeName = profile.businessName.trim().slice(0, 140) || 'My Business';
+    const safePhone = (profile.phone || '').trim().slice(0, 40);
+    const safeAddress = profile.address.trim().slice(0, 300) || '-';
+
     if (existingWholesaler.exists()) {
-      await updateDoc(wholesalerRef, {
-        businessName: profile.businessName.trim(),
-        phone: (profile.phone || '').trim(),
-        address: profile.address.trim(),
-        active: profile.isOnlineWholesaler,
-        updatedAt: serverTimestamp(),
-      });
+      const ex = existingWholesaler.data() as Record<string, unknown>;
+      const exStatus = ex.approvalStatus as WholesalerApprovalStatus | undefined;
+      if (isAdmin) {
+        await updateDoc(wholesalerRef, {
+          businessName: safeName,
+          phone: safePhone,
+          address: safeAddress,
+          active: profile.isOnlineWholesaler,
+          approvalStatus: profile.isOnlineWholesaler ? 'approved' : exStatus || 'pending',
+          updatedAt: serverTimestamp(),
+        });
+      } else if (!profile.isOnlineWholesaler) {
+        await updateDoc(wholesalerRef, {
+          businessName: safeName,
+          phone: safePhone,
+          address: safeAddress,
+          active: false,
+          approvalStatus: exStatus === 'rejected' ? 'rejected' : 'pending',
+          updatedAt: serverTimestamp(),
+        });
+      } else if (ex.active === true || exStatus === 'approved') {
+        await updateDoc(wholesalerRef, {
+          businessName: safeName,
+          phone: safePhone,
+          address: safeAddress,
+          updatedAt: serverTimestamp(),
+        });
+      } else {
+        await updateDoc(wholesalerRef, {
+          businessName: safeName,
+          phone: safePhone,
+          address: safeAddress,
+          active: false,
+          approvalStatus: 'pending',
+          updatedAt: serverTimestamp(),
+        });
+      }
     } else if (profile.isOnlineWholesaler) {
       await setDoc(wholesalerRef, {
         ownerUid: profile.uid,
-        businessName: profile.businessName.trim(),
-        phone: (profile.phone || '').trim(),
-        address: profile.address.trim(),
-        active: true,
+        businessName: safeName,
+        phone: safePhone,
+        address: safeAddress,
+        active: isAdmin,
+        approvalStatus: isAdmin ? 'approved' : 'pending',
         updatedAt: serverTimestamp(),
       });
     }
@@ -384,6 +503,9 @@ export async function saveBusinessProfileRemote(profile: BusinessProfile): Promi
 
 export async function ensureWholesalerDocument(profile: BusinessProfile): Promise<void> {
   if (!profile.isOnlineWholesaler) return;
+  const isAdmin =
+    Boolean(auth.currentUser?.emailVerified) &&
+    auth.currentUser?.email?.toLowerCase() === BOOTSTRAPPED_ADMIN_EMAIL.toLowerCase();
   const wholesalerRef = doc(db, 'wholesalers', profile.uid);
   try {
     const existingWholesaler = await getDoc(wholesalerRef);
@@ -393,12 +515,82 @@ export async function ensureWholesalerDocument(profile: BusinessProfile): Promis
         businessName: profile.businessName.trim().slice(0, 140) || 'My Business',
         phone: (profile.phone || '').trim().slice(0, 40),
         address: profile.address.trim().slice(0, 300) || '-',
-        active: true,
+        active: isAdmin,
+        approvalStatus: isAdmin ? 'approved' : 'pending',
         updatedAt: serverTimestamp(),
       });
     }
   } catch (err) {
     handleFirestoreError(err, OperationType.WRITE, `wholesalers/${profile.uid}`);
+  }
+}
+
+function mapWholesalerDoc(id: string, raw: Record<string, unknown>): Wholesaler {
+  const active = Boolean(raw.active);
+  const rawStatus = raw.approvalStatus;
+  const approvalStatus: WholesalerApprovalStatus =
+    rawStatus === 'pending' || rawStatus === 'approved' || rawStatus === 'rejected'
+      ? rawStatus
+      : active
+      ? 'approved'
+      : 'pending';
+  return {
+    ownerUid: String(raw.ownerUid || id),
+    businessName: String(raw.businessName || ''),
+    phone: typeof raw.phone === 'string' ? raw.phone : '',
+    address: String(raw.address || ''),
+    active,
+    approvalStatus,
+    updatedAt: normalizeTimestampField(raw.updatedAt),
+    catalog: [],
+  };
+}
+
+export async function fetchMyWholesalerStatus(uid: string): Promise<Wholesaler | null> {
+  const path = `wholesalers/${uid}`;
+  try {
+    const snap = await getDoc(doc(db, 'wholesalers', uid));
+    if (!snap.exists()) return null;
+    return mapWholesalerDoc(snap.id, snap.data() as Record<string, unknown>);
+  } catch (err) {
+    handleFirestoreError(err, OperationType.GET, path);
+  }
+}
+
+export async function fetchAllWholesalersForAdmin(): Promise<Wholesaler[]> {
+  try {
+    const snap = await getDocs(query(collection(db, 'wholesalers'), limit(200)));
+    return snap.docs
+      .map((d) => mapWholesalerDoc(d.id, d.data() as Record<string, unknown>))
+      .sort((a, b) => {
+        const order: Record<WholesalerApprovalStatus, number> = {
+          pending: 0,
+          approved: 1,
+          rejected: 2,
+        };
+        const diff =
+          order[a.approvalStatus || 'pending'] - order[b.approvalStatus || 'pending'];
+        if (diff !== 0) return diff;
+        return b.updatedAt.localeCompare(a.updatedAt);
+      });
+  } catch (err) {
+    handleFirestoreError(err, OperationType.LIST, 'wholesalers');
+  }
+}
+
+export async function updateWholesalerApprovalRemote(
+  wholesalerUid: string,
+  approvalStatus: WholesalerApprovalStatus
+): Promise<void> {
+  const path = `wholesalers/${wholesalerUid}`;
+  try {
+    await updateDoc(doc(db, 'wholesalers', wholesalerUid), {
+      approvalStatus,
+      active: approvalStatus === 'approved',
+      updatedAt: serverTimestamp(),
+    });
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, path);
   }
 }
 
@@ -444,19 +636,7 @@ export async function fetchWholesalersDirectory(): Promise<Wholesaler[]> {
     const snap = await getDocs(
       query(collection(db, 'wholesalers'), where('active', '==', true), limit(100))
     );
-    return snap.docs.map((d) => {
-      const raw = d.data() as Record<string, unknown>;
-      const ownerUid = String(raw.ownerUid || d.id);
-      return {
-        ownerUid,
-        businessName: String(raw.businessName || ''),
-        phone: typeof raw.phone === 'string' ? raw.phone : '',
-        address: String(raw.address || ''),
-        active: Boolean(raw.active),
-        updatedAt: normalizeTimestampField(raw.updatedAt),
-        catalog: [],
-      };
-    });
+    return snap.docs.map((d) => mapWholesalerDoc(d.id, d.data() as Record<string, unknown>));
   } catch (err) {
     handleFirestoreError(err, OperationType.LIST, 'wholesalers');
   }
@@ -524,7 +704,7 @@ export async function createOnlineOrderRemote(order: OnlineOrder): Promise<void>
       wholesalerName: order.wholesalerName,
       wholesalerPhone: order.wholesalerPhone || '',
       wholesalerAddress: order.wholesalerAddress || '',
-      items: order.items,
+      items: stripUndefinedDeep(order.items),
       totalAmount: order.totalAmount,
       status: 'pending',
       notes: order.notes || '',

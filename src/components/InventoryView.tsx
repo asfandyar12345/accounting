@@ -6,8 +6,8 @@ import { exportInventoryToExcel } from '../lib/exportUtils';
 import type { Product } from '../types/accounting';
 
 export function InventoryView() {
-  const { data, permissions, saveProduct, saveCategory, adjustStock } = useLedger();
-  const currency = data.settings.currency || 'USD';
+  const { data, permissions, pushToast, saveProduct, saveCategory, adjustStock } = useLedger();
+  const currency = data.settings.currency || 'PKR';
 
   const [tab, setTab] = useState<'all' | 'low' | 'categories' | 'adjustments'>('all');
   const [search, setSearch] = useState('');
@@ -54,7 +54,7 @@ export function InventoryView() {
   const openNewProduct = () => {
     setEditingProduct(null);
     setName('');
-    setCategoryId(data.categories[0]?.id || 'cat-general');
+    setCategoryId('cat-general');
     setCostPrice('0');
     setSalePrice('0');
     setDiscountPercent('0');
@@ -67,7 +67,7 @@ export function InventoryView() {
   const openEditProduct = (p: Product) => {
     setEditingProduct(p);
     setName(p.name);
-    setCategoryId(p.categoryId);
+    setCategoryId(p.categoryId || 'cat-general');
     setCostPrice(String(p.costPrice));
     setSalePrice(String(p.salePrice));
     setDiscountPercent(String(p.discountPercent ?? 0));
@@ -77,20 +77,34 @@ export function InventoryView() {
     setShowProductModal(true);
   };
 
+  const parsedCost = Math.max(0, Number(costPrice) || 0);
+  const parsedSale = Math.max(0, Number(salePrice) || 0);
+  const parsedDisc = Math.min(100, Math.max(0, Number(discountPercent) || 0));
+  const netSaleAfterDisc = parsedSale * (1 - parsedDisc / 100);
+  const saleBelowCost = parsedCost > 0 && parsedSale > 0 && parsedSale < parsedCost;
+  const discountCausesLoss =
+    parsedCost > 0 && parsedSale > 0 && !saleBelowCost && netSaleAfterDisc < parsedCost;
+
   const handleSaveProduct = (e: React.FormEvent) => {
     e.preventDefault();
-    if (!name.trim()) return;
-    if (data.categories.length === 0 && categoryId === 'cat-general') {
-      saveCategory({ id: 'cat-general', name: 'General Inventory', description: 'Default product category' });
+    const trimmedName = name.trim();
+    if (!trimmedName) return;
+    if (saleBelowCost) {
+      pushToast('warning', `Warning: Sale price for ${trimmedName} is lower than purchase price.`);
+    } else if (discountCausesLoss) {
+      pushToast(
+        'warning',
+        `Warning: ${parsedDisc}% discount on ${trimmedName} results in a loss (net ${formatCurrency(netSaleAfterDisc, currency)} vs purchase ${formatCurrency(parsedCost, currency)}).`
+      );
     }
-    const clampedDiscount = Math.min(100, Math.max(0, Number(discountPercent) || 0));
     saveProduct({
       id: editingProduct?.id,
-      name: name.trim(),
-      categoryId: categoryId || 'cat-general',
-      costPrice: Math.max(0, Number(costPrice) || 0),
-      salePrice: Math.max(0, Number(salePrice) || 0),
-      discountPercent: clampedDiscount,
+      name: trimmedName,
+      categoryId: editingProduct?.categoryId || categoryId || 'cat-general',
+      categoryName: editingProduct?.categoryName || 'General',
+      costPrice: parsedCost,
+      salePrice: parsedSale,
+      discountPercent: parsedDisc,
       stockQty: Number(stockQty) || 0,
       reorderLevel: Math.max(0, Number(reorderLevel) || 0),
       trackInventory,
@@ -468,18 +482,6 @@ export function InventoryView() {
               <label className="block text-xs font-medium text-slate-600 mb-1">Product Name</label>
               <input required value={name} onChange={(e) => setName(e.target.value)} className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg" />
             </div>
-            <div>
-              <label className="block text-xs font-medium text-slate-600 mb-1">Category</label>
-              <select value={categoryId} onChange={(e) => setCategoryId(e.target.value)} className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg bg-white">
-                {data.categories.length === 0 ? (
-                  <option value="cat-general">General Inventory</option>
-                ) : (
-                  data.categories.map((c) => (
-                    <option key={c.id} value={c.id}>{c.name}</option>
-                  ))
-                )}
-              </select>
-            </div>
             <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
               <div>
                 <label className="block text-xs font-medium text-slate-600 mb-1">Purchase Price</label>
@@ -494,6 +496,13 @@ export function InventoryView() {
                 <input type="number" step="0.01" min="0" max="100" value={discountPercent} onChange={(e) => setDiscountPercent(e.target.value)} className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg font-mono tabular-nums" />
               </div>
             </div>
+            {(saleBelowCost || discountCausesLoss) && (
+              <div className="px-3 py-2 rounded-lg bg-amber-50 border border-amber-300 text-xs text-amber-900">
+                {saleBelowCost
+                  ? 'Warning: Sale price is lower than purchase price.'
+                  : `Warning: After ${parsedDisc}% discount, net price (${formatCurrency(netSaleAfterDisc, currency)}) is below purchase price (${formatCurrency(parsedCost, currency)}) and will result in a loss.`}
+              </div>
+            )}
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
               <div>
                 <label className="block text-xs font-medium text-slate-600 mb-1">Stock Qty</label>

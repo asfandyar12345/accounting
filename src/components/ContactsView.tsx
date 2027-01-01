@@ -9,8 +9,8 @@ interface ContactsViewProps {
 }
 
 export function ContactsView({ mode = 'all' }: ContactsViewProps) {
-  const { data, permissions, saveContact } = useLedger();
-  const currency = data.settings.currency || 'USD';
+  const { data, permissions, saveContact, pushToast } = useLedger();
+  const currency = data.settings.currency || 'PKR';
 
   const [filter, setFilter] = useState<'all' | 'customer' | 'supplier'>(mode);
   const [search, setSearch] = useState('');
@@ -105,14 +105,30 @@ export function ContactsView({ mode = 'all' }: ContactsViewProps) {
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
-    if (!name.trim()) return;
+    const trimmedName = name.trim();
+    const trimmedPhone = phone.trim();
+    const trimmedEmail = email.trim();
+
+    if (!trimmedName) {
+      pushToast('warning', 'Business Name is required.');
+      return;
+    }
+    if (trimmedPhone && !/^0\d{10}$/.test(trimmedPhone)) {
+      pushToast('warning', 'Phone number must be 11 digits long and start with 0 (e.g. 03001234567).');
+      return;
+    }
+    if (trimmedEmail && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(trimmedEmail)) {
+      pushToast('warning', 'Please enter a valid email address.');
+      return;
+    }
+
     saveContact({
       id: editing?.id,
       type: editing ? type : mode === 'all' ? type : mode,
-      name: name.trim(),
+      name: trimmedName,
       contactPerson: contactPerson.trim(),
-      email: email.trim(),
-      phone: phone.trim(),
+      email: trimmedEmail,
+      phone: trimmedPhone,
       address: address.trim(),
       taxNumber: taxNumber.trim(),
       openingBalance: editing?.openingBalance || 0,
@@ -293,6 +309,7 @@ export function ContactsView({ mode = 'all' }: ContactsViewProps) {
       {modalOpen && (
         <div className="fixed inset-0 z-50 bg-white sm:bg-slate-900/40 flex items-stretch sm:items-center justify-center p-0 sm:p-4 overflow-y-auto">
           <form
+            noValidate
             onSubmit={handleSubmit}
             className="bg-white border-0 sm:border sm:border-slate-200 rounded-none sm:rounded-xl w-full max-w-lg min-h-[100dvh] sm:min-h-0 p-4 sm:p-6 space-y-4 sm:max-h-[92vh] overflow-y-auto"
           >
@@ -339,13 +356,14 @@ export function ContactsView({ mode = 'all' }: ContactsViewProps) {
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
               <div>
                 <label className="block text-xs font-medium text-slate-600 mb-1">
-                  Phone Number <span className="text-red-600">*</span>
+                  Phone Number (Optional)
                 </label>
                 <input
-                  required
+                  type="tel"
+                  inputMode="numeric"
                   value={phone}
                   onChange={(e) => setPhone(e.target.value)}
-                  placeholder="+92 300 0000000"
+                  placeholder="03001234567"
                   className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg font-mono"
                 />
               </div>
@@ -362,10 +380,9 @@ export function ContactsView({ mode = 'all' }: ContactsViewProps) {
             </div>
             <div>
               <label className="block text-xs font-medium text-slate-600 mb-1">
-                Address <span className="text-red-600">*</span>
+                Address (Optional)
               </label>
               <textarea
-                required
                 rows={2}
                 value={address}
                 onChange={(e) => setAddress(e.target.value)}
@@ -381,6 +398,7 @@ export function ContactsView({ mode = 'all' }: ContactsViewProps) {
                 type="email"
                 value={email}
                 onChange={(e) => setEmail(e.target.value)}
+                placeholder="name@example.com"
                 className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg"
               />
             </div>

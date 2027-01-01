@@ -9,7 +9,6 @@ import {
 import { useMemo, useState } from 'react';
 import { useLedger } from '../context/LedgerContext';
 import {
-  addDaysIso,
   calculateDocumentTotals,
   computeDocProfit,
   docTypeLabel,
@@ -37,16 +36,24 @@ interface Props {
   mode: 'sales' | 'purchases';
 }
 
+const DEFAULT_CUSTOMER_ID = 'cnt-default-customer';
+const DEFAULT_CUSTOMER_NAME = 'New Customer';
+const DEFAULT_VENDOR_ID = 'cnt-default-vendor';
+const DEFAULT_VENDOR_NAME = 'New Company';
+
 export function DocumentsView({ mode }: Props) {
   const {
     data,
     permissions,
+    pushToast,
     createTradeDocument,
     convertQuotationToInvoice,
     recordPayment,
     voidTradeDocument,
   } = useLedger();
-  const currency = data.settings.currency || 'USD';
+  const currency = data.settings.currency || 'PKR';
+  const defaultContactId = mode === 'sales' ? DEFAULT_CUSTOMER_ID : DEFAULT_VENDOR_ID;
+  const defaultContactName = mode === 'sales' ? DEFAULT_CUSTOMER_NAME : DEFAULT_VENDOR_NAME;
 
   const allowedTypes: DocType[] =
     mode === 'sales' ? ['invoice', 'quotation', 'sales_return'] : ['bill', 'purchase_return'];
@@ -62,7 +69,6 @@ export function DocumentsView({ mode }: Props) {
   const [docType, setDocType] = useState<DocType>(allowedTypes[0]);
   const [contactId, setContactId] = useState('');
   const [issueDate, setIssueDate] = useState(todayIso());
-  const [dueDate, setDueDate] = useState(addDaysIso(todayIso(), 30));
   const [paymentTerms, setPaymentTerms] = useState<PaymentTerms>('cash');
   const [initialPaidAmount, setInitialPaidAmount] = useState('');
   const [initialPayMethod, setInitialPayMethod] = useState<PaymentMethod>('cash');
@@ -101,9 +107,8 @@ export function DocumentsView({ mode }: Props) {
 
   const openBuilder = (initialType: DocType = allowedTypes[0]) => {
     setDocType(initialType);
-    setContactId(contactsForMode[0]?.id || '');
+    setContactId(defaultContactId);
     setIssueDate(todayIso());
-    setDueDate(addDaysIso(todayIso(), 30));
     setPaymentTerms('cash');
     setInitialPaidAmount('');
     setInitialPayMethod('cash');
@@ -158,12 +163,46 @@ export function DocumentsView({ mode }: Props) {
     paymentTerms === 'partial' &&
     (parsedPartialAmt <= 0 || parsedPartialAmt >= computedTotals.totalAmount);
 
+  const profitabilityWarnings = useMemo(() => {
+    if (mode !== 'sales') return { belowCost: [] as string[], discountLoss: [] as string[], totalLoss: false };
+    const belowCost: string[] = [];
+    const discountLoss: string[] = [];
+    computedTotals.lineItems.forEach((calc, idx) => {
+      const raw = lines[idx];
+      if (!raw || !raw.description.trim()) return;
+      const purchase = Number(calc.costPrice) || 0;
+      if (purchase <= 0) return;
+      if (calc.unitPrice < purchase) {
+        belowCost.push(raw.description.trim());
+      } else if ((calc.lineProfit ?? 0) < 0) {
+        discountLoss.push(raw.description.trim());
+      }
+    });
+    return { belowCost, discountLoss, totalLoss: computedTotals.totalProfit < 0 };
+  }, [mode, computedTotals, lines]);
+
   const handleSubmitDoc = (e: React.FormEvent) => {
     e.preventDefault();
-    const contact = contactsForMode.find((c) => c.id === contactId);
-    if (!contact) return;
+    const matchedContact = contactsForMode.find((c) => c.id === contactId);
+    const resolvedContact = matchedContact
+      ? { id: matchedContact.id, name: matchedContact.name, phone: matchedContact.phone }
+      : { id: defaultContactId, name: defaultContactName, phone: '' };
     const validLines = computedTotals.lineItems.filter((l) => l.description.trim() && l.quantity > 0);
     if (validLines.length === 0) return;
+
+    if (mode === 'sales') {
+      if (profitabilityWarnings.belowCost.length > 0) {
+        pushToast(
+          'warning',
+          `Warning: Sale price is lower than purchase price for ${profitabilityWarnings.belowCost.join(', ')}.`
+        );
+      } else if (profitabilityWarnings.discountLoss.length > 0 || profitabilityWarnings.totalLoss) {
+        pushToast(
+          'warning',
+          'Warning: Applied discount results in a loss on this invoice.'
+        );
+      }
+    }
 
     const isQuotation = docType === 'quotation';
     let initialPayment:
@@ -189,11 +228,11 @@ export function DocumentsView({ mode }: Props) {
       {
         docType,
         status: 'sent',
-        contactId: contact.id,
-        contactName: contact.name,
-        contactPhone: contact.phone,
+        contactId: resolvedContact.id,
+        contactName: resolvedContact.name,
+        contactPhone: resolvedContact.phone,
         issueDate,
-        dueDate,
+        dueDate: issueDate,
         taxInclusive: false,
         subtotal: computedTotals.subtotal,
         taxTotal: 0,
@@ -362,7 +401,7 @@ export function DocumentsView({ mode }: Props) {
                   <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1 text-xs">
                     <span className="text-slate-500">
                       {doc.docType === 'quotation'
-                        ? `Due ${doc.dueDate}`
+                        ? doc.issueDate
                         : `Bal: ${formatCurrency(balance, currency)}`}
                     </span>
                     {mode === 'sales' && (
@@ -406,7 +445,7 @@ export function DocumentsView({ mode }: Props) {
                 <th className="py-2.5 px-5">Number</th>
                 <th className="py-2.5 px-4">Type</th>
                 <th className="py-2.5 px-4">{mode === 'sales' ? 'Customer' : 'Supplier'}</th>
-                <th className="py-2.5 px-4">Issue / Due</th>
+                <th className="py-2.5 px-4">Issue Date</th>
                 <th className="py-2.5 px-4">Status</th>
                 <th className="py-2.5 px-4 text-right">Total</th>
                 {mode === 'sales' && <th className="py-2.5 px-4 text-right">Profit</th>}
@@ -446,7 +485,6 @@ export function DocumentsView({ mode }: Props) {
                       <td className="py-3 px-4 text-slate-900">{doc.contactName}</td>
                       <td className="py-3 px-4 font-mono tabular-nums text-xs text-slate-500">
                         {doc.issueDate}
-                        <span className="block">Due {doc.dueDate}</span>
                       </td>
                       <td className="py-3 px-4">
                         <span
@@ -529,7 +567,7 @@ export function DocumentsView({ mode }: Props) {
               </button>
             </div>
 
-            <div className="grid grid-cols-1 sm:grid-cols-4 gap-3">
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
               <div>
                 <label className="block text-xs font-medium text-slate-600 mb-1">Document Type</label>
                 <select value={docType} onChange={(e) => setDocType(e.target.value as DocType)} className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg bg-white">
@@ -538,27 +576,20 @@ export function DocumentsView({ mode }: Props) {
                   ))}
                 </select>
               </div>
-              <div className="sm:col-span-1">
+              <div>
                 <label className="block text-xs font-medium text-slate-600 mb-1">
                   {mode === 'sales' ? 'Customer' : 'Vendor'}
                 </label>
-                <select required value={contactId} onChange={(e) => setContactId(e.target.value)} className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg bg-white">
-                  {contactsForMode.length === 0 ? (
-                    <option value="">{mode === 'sales' ? 'Add a customer first' : 'Add a vendor first'}</option>
-                  ) : (
-                    contactsForMode.map((c) => (
-                      <option key={c.id} value={c.id}>{c.name}</option>
-                    ))
-                  )}
+                <select value={contactId} onChange={(e) => setContactId(e.target.value)} className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg bg-white">
+                  <option value={defaultContactId}>{defaultContactName}</option>
+                  {contactsForMode.map((c) => (
+                    <option key={c.id} value={c.id}>{c.name}</option>
+                  ))}
                 </select>
               </div>
               <div>
                 <label className="block text-xs font-medium text-slate-600 mb-1">Issue Date</label>
                 <input type="date" value={issueDate} onChange={(e) => setIssueDate(e.target.value)} className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg font-mono" />
-              </div>
-              <div>
-                <label className="block text-xs font-medium text-slate-600 mb-1">Due Date</label>
-                <input type="date" value={dueDate} onChange={(e) => setDueDate(e.target.value)} className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg font-mono" />
               </div>
             </div>
 
@@ -950,13 +981,38 @@ export function DocumentsView({ mode }: Props) {
               </div>
             </div>
 
+            {mode === 'sales' &&
+              (profitabilityWarnings.belowCost.length > 0 ||
+                profitabilityWarnings.discountLoss.length > 0 ||
+                profitabilityWarnings.totalLoss) && (
+                <div className="px-3.5 py-2.5 rounded-lg bg-amber-50 border border-amber-300 text-xs text-amber-900 space-y-1">
+                  {profitabilityWarnings.belowCost.length > 0 && (
+                    <p className="font-medium">
+                      Warning: Sale price is lower than purchase price for:{' '}
+                      {profitabilityWarnings.belowCost.join(', ')}.
+                    </p>
+                  )}
+                  {profitabilityWarnings.discountLoss.length > 0 && (
+                    <p className="font-medium">
+                      Warning: Applied discount results in a loss on:{' '}
+                      {profitabilityWarnings.discountLoss.join(', ')}.
+                    </p>
+                  )}
+                  {profitabilityWarnings.totalLoss && (
+                    <p>
+                      Overall invoice profit is negative ({formatCurrency(computedTotals.totalProfit, currency)}).
+                    </p>
+                  )}
+                </div>
+              )}
+
             <div className="flex justify-end gap-2">
               <button type="button" onClick={() => setCreating(false)} className="px-4 py-2 text-sm text-slate-700 border border-slate-300 rounded-lg hover:bg-slate-50">
                 Cancel
               </button>
               <button
                 type="submit"
-                disabled={!contactId || validLinesCount === 0 || partialInvalid}
+                disabled={validLinesCount === 0 || partialInvalid}
                 className="px-4 py-2 text-sm font-medium text-white bg-teal-700 rounded-lg hover:bg-teal-800 disabled:opacity-50"
               >
                 Save & Post Ledger
@@ -1022,7 +1078,7 @@ export function DocumentsView({ mode }: Props) {
                 {previewDoc.provisionalNumber && (
                   <p className="text-xs text-slate-500">Reconciled from {previewDoc.provisionalNumber}</p>
                 )}
-                <p className="text-xs text-slate-500 mt-1">Issued {previewDoc.issueDate} · Due {previewDoc.dueDate}</p>
+                <p className="text-xs text-slate-500 mt-1">Issued {previewDoc.issueDate}</p>
                 {previewDoc.paymentTerms && (
                   <p className="text-xs font-medium text-slate-700 mt-0.5">
                     Terms: {paymentTermsLabel(previewDoc.paymentTerms)}

@@ -4,13 +4,12 @@ import { useLedger } from '../context/LedgerContext';
 
 export function SettingsView() {
   const {
-    mode,
     permissions,
     data,
+    isPlatformAdmin,
+    myWholesalerStatus,
     updateSettings,
     saveBusinessProfile,
-    loadSampleData,
-    clearWorkspaceData,
   } = useLedger();
 
   const [businessName, setBusinessName] = useState(
@@ -30,7 +29,7 @@ export function SettingsView() {
   );
   const [savingProfile, setSavingProfile] = useState(false);
 
-  const [currency, setCurrency] = useState(data.settings.currency);
+  const [currency, setCurrency] = useState(data.settings.currency || 'PKR');
   const [invoicePrefix, setInvoicePrefix] = useState(data.settings.invoicePrefix);
   const [quotePrefix, setQuotePrefix] = useState(data.settings.quotePrefix);
   const [billPrefix, setBillPrefix] = useState(data.settings.billPrefix);
@@ -140,6 +139,29 @@ export function SettingsView() {
             </span>
           </label>
 
+          {isOnlineWholesaler && !isPlatformAdmin && (() => {
+            const status = myWholesalerStatus?.approvalStatus || (myWholesalerStatus?.active ? 'approved' : 'pending');
+            if (status === 'approved') {
+              return (
+                <div className="px-3 py-2.5 rounded-lg bg-emerald-50 border border-emerald-200 text-xs text-emerald-800">
+                  Wholesaler listing is <strong>approved and active</strong> in Online Order.
+                </div>
+              );
+            }
+            if (status === 'rejected') {
+              return (
+                <div className="px-3 py-2.5 rounded-lg bg-red-50 border border-red-200 text-xs text-red-800">
+                  Wholesaler registration was <strong>rejected</strong>. Update your details and save to resubmit for administrator approval.
+                </div>
+              );
+            }
+            return (
+              <div className="px-3 py-2.5 rounded-lg bg-amber-50 border border-amber-200 text-xs text-amber-800">
+                <strong>Pending administrator approval.</strong> Your business will appear in Online Order once authorized by the administrator.
+              </div>
+            );
+          })()}
+
           {data.businessProfile?.isLicensedPharmacist && (
             <div className="flex items-start gap-2.5 p-3 rounded-lg bg-slate-50 border border-slate-200 text-xs text-slate-600">
               <ShieldCheck className="w-4 h-4 text-teal-700 shrink-0 mt-0.5" />
@@ -216,31 +238,6 @@ export function SettingsView() {
               </button>
             )}
           </form>
-
-          <div className="bg-white border border-slate-200 rounded-xl p-4 sm:p-6 space-y-3">
-            <h2 className="text-base font-semibold text-slate-900">Sample Data & Reset</h2>
-            <p className="text-xs text-slate-500">
-              Load balanced demo books to explore reports, or reset local storage to start fresh.
-            </p>
-            <div className="flex flex-wrap gap-2">
-              {permissions.canManageCatalog && (
-                <button
-                  onClick={loadSampleData}
-                  className="px-3.5 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50"
-                >
-                  Load Sample Books
-                </button>
-              )}
-              {mode === 'sandbox' && (
-                <button
-                  onClick={clearWorkspaceData}
-                  className="px-3.5 py-2 text-xs font-medium text-red-700 bg-white border border-red-200 rounded-lg hover:bg-red-50"
-                >
-                  Reset Local Data
-                </button>
-              )}
-            </div>
-          </div>
         </div>
       </div>
 

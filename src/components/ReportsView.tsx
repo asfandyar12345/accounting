@@ -25,7 +25,7 @@ import {
 
 export function ReportsView() {
   const { data } = useLedger();
-  const currency = data.settings.currency || 'USD';
+  const currency = data.settings.currency || 'PKR';
 
   const [report, setReport] = useState<'pnl' | 'balance' | 'cashflow' | 'audit'>('balance');
   const [fromDate, setFromDate] = useState('');

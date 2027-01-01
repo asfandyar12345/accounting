@@ -1,6 +1,4 @@
-import JSZip from 'jszip';
-import { CloudOff, Download, RefreshCw, ShieldAlert, Smartphone, Wifi } from 'lucide-react';
-import { useState } from 'react';
+import { CloudOff, RefreshCw, ShieldAlert, Wifi } from 'lucide-react';
 import { useLedger } from '../context/LedgerContext';
 import { getDeviceId } from '../lib/offlineStore';
 
@@ -31,36 +29,6 @@ export function SyncView() {
   } = useLedger();
 
   const deviceId = getDeviceId();
-  const [downloadingRn, setDownloadingRn] = useState(false);
-  const [rnStatus, setRnStatus] = useState('');
-
-  const handleDownloadReactNativeZip = async () => {
-    setDownloadingRn(true);
-    setRnStatus('');
-    try {
-      const res = await fetch('/api/react-native/files');
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'Could not load React Native files.');
-      const zip = new JSZip();
-      for (const f of data.files as Array<{ path: string; content: string }>) {
-        zip.file(`ledgercore-react-native/${f.path}`, f.content);
-      }
-      const blob = await zip.generateAsync({ type: 'blob' });
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement('a');
-      a.href = url;
-      a.download = 'ledgercore-react-native.zip';
-      document.body.appendChild(a);
-      a.click();
-      document.body.removeChild(a);
-      URL.revokeObjectURL(url);
-      setRnStatus(`Downloaded ${data.files.length} files for Android, iOS, and Windows.`);
-    } catch (err) {
-      setRnStatus(err instanceof Error ? err.message : 'Download failed.');
-    } finally {
-      setDownloadingRn(false);
-    }
-  };
 
   return (
     <div className="space-y-6">
@@ -239,28 +207,6 @@ export function SyncView() {
             </tbody>
           </table>
         </div>
-      </div>
-
-      {/* React Native Mobile & Windows Companion Export */}
-      <div className="bg-white border border-slate-200 rounded-xl p-4 sm:p-6 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-        <div className="space-y-1">
-          <h2 className="text-base font-semibold text-slate-900 flex items-center gap-2">
-            <Smartphone className="w-4 h-4 text-teal-700" />
-            React Native App (Android, iOS & Windows)
-          </h2>
-          <p className="text-xs text-slate-500 max-w-2xl">
-            Download the native companion project using op-sqlite, NetInfo, React Native for Windows adaptive rail navigation, Firebase Google Sign-In, A4 PDF print, Excel export, and WhatsApp PDF sharing.
-          </p>
-          {rnStatus && <p className="text-xs font-medium text-teal-700 pt-1">{rnStatus}</p>}
-        </div>
-        <button
-          onClick={handleDownloadReactNativeZip}
-          disabled={downloadingRn}
-          className="px-4 py-2 text-xs font-medium text-white bg-slate-900 rounded-lg hover:bg-slate-800 inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 disabled:opacity-50"
-        >
-          <Download className="w-3.5 h-3.5" />
-          {downloadingRn ? 'Bundling ZIP…' : 'Download RN Project (.zip)'}
-        </button>
       </div>
 
       {/* Cross-Platform Architecture & Flutter/Drift Mapping Blueprint */}

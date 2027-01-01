@@ -16,8 +16,8 @@ interface Props {
 }
 
 export function DashboardView({ onNavigate }: Props) {
-  const { data, loadSampleData, permissions } = useLedger();
-  const currency = data.settings.currency || 'USD';
+  const { data } = useLedger();
+  const currency = data.settings.currency || 'PKR';
 
   const pnl = useMemo(
     () => computeProfitAndLoss(data.accounts, data.journalEntries),
@@ -78,8 +78,6 @@ export function DashboardView({ onNavigate }: Props) {
     [data.documents]
   );
 
-  const isEmpty = data.documents.length === 0 && data.products.length === 0;
-
   return (
     <div className="space-y-6">
       <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-4">
@@ -94,15 +92,6 @@ export function DashboardView({ onNavigate }: Props) {
             </span>
           </p>
         </div>
-
-        {isEmpty && permissions.canManageCatalog && (
-          <button
-            onClick={loadSampleData}
-            className="px-4 py-2 text-sm font-medium text-white bg-teal-700 rounded-lg hover:bg-teal-800 transition-colors whitespace-nowrap shrink-0"
-          >
-            Load Sample Books
-          </button>
-        )}
       </div>
 
       {/* Primary KPI Strip */}

@@ -283,7 +283,7 @@
     },
     "Wholesaler": {
       "title": "Wholesaler",
-      "description": "Directory listing for businesses opted in as online/wholesaler sellers.",
+      "description": "Directory listing for businesses opted in as online/wholesaler sellers (requires administrator approval before activation).",
       "type": "object",
       "properties": {
         "ownerUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
@@ -291,6 +291,7 @@
         "phone": { "type": "string", "maxLength": 40 },
         "address": { "type": "string", "minLength": 1, "maxLength": 300 },
         "active": { "type": "boolean" },
+        "approvalStatus": { "type": "string", "enum": ["pending", "approved", "rejected"] },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["ownerUid", "businessName", "address", "active", "updatedAt"]

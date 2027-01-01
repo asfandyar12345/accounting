@@ -16,7 +16,7 @@ function sanitizeFileName(name: string): string {
 
 export function generateTradeDocPdf(doc: TradeDocument, settings: OrgSettings): jsPDF {
   const pdf = new jsPDF({ orientation: 'portrait', unit: 'mm', format: 'a4' });
-  const currency = settings.currency || 'USD';
+  const currency = settings.currency || 'PKR';
 
   // Header band
   pdf.setFillColor(15, 23, 42);
@@ -59,8 +59,7 @@ export function generateTradeDocPdf(doc: TradeDocument, settings: OrgSettings): 
   pdf.setTextColor(71, 85, 105);
   pdf.setFontSize(9);
   pdf.text(`Issue Date: ${doc.issueDate}`, 196, 44, { align: 'right' });
-  pdf.text(`Due Date: ${doc.dueDate}`, 196, 50, { align: 'right' });
-  pdf.text(`Status: ${doc.status.toUpperCase()}`, 196, 56, { align: 'right' });
+  pdf.text(`Status: ${doc.status.toUpperCase()}`, 196, 50, { align: 'right' });
   if (doc.paymentTerms) {
     const termsLabel =
       doc.paymentTerms === 'cash'
@@ -68,7 +67,7 @@ export function generateTradeDocPdf(doc: TradeDocument, settings: OrgSettings): 
         : doc.paymentTerms === 'partial'
         ? 'Partially Paid'
         : 'Unpaid';
-    pdf.text(`Terms: ${termsLabel}`, 196, 61, { align: 'right' });
+    pdf.text(`Terms: ${termsLabel}`, 196, 56, { align: 'right' });
   }
 
   const isSalesSide = doc.docType === 'invoice' || doc.docType === 'quotation';
@@ -336,7 +335,7 @@ export function buildWhatsAppDocMessage(doc: TradeDocument, settings: OrgSetting
     `Hello ${doc.contactName},`,
     `Please find attached ${docTypeLabel(doc.docType)} ${doc.docNumber} from ${settings.businessName}.`,
     `Total: ${formatCurrency(doc.totalAmount, settings.currency)}`,
-    doc.docType !== 'quotation' ? `Balance Due: ${formatCurrency(balance, settings.currency)}` : `Valid Until: ${doc.dueDate}`,
+    doc.docType !== 'quotation' ? `Balance Due: ${formatCurrency(balance, settings.currency)}` : '',
     `Issue Date: ${doc.issueDate}`,
   ].join('\n');
 }

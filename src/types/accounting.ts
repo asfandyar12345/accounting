@@ -318,12 +318,15 @@ export interface WholesalerCatalogItem {
   updatedAt: string;
 }
 
+export type WholesalerApprovalStatus = 'pending' | 'approved' | 'rejected';
+
 export interface Wholesaler {
   ownerUid: string;
   businessName: string;
   phone?: string;
   address: string;
   active: boolean;
+  approvalStatus?: WholesalerApprovalStatus;
   updatedAt: string;
   catalog?: WholesalerCatalogItem[];
 }
@@ -444,5 +447,6 @@ export type AppSection =
   | 'contacts'
   | 'accounting'
   | 'reports'
+  | 'approvals'
   | 'sync'
   | 'settings';

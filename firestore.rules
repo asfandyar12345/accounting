@@ -35,6 +35,10 @@ service cloud.firestore {
       return isVerified() && request.auth.uid == uid;
     }
 
+    function isPlatformAdmin() {
+      return isVerified() && request.auth.token.email == '0333913o541@gmail.com';
+    }
+
     function tenantPath(ownerUid) {
       return /databases/$(database)/documents/tenants/$(ownerUid);
     }
@@ -303,12 +307,13 @@ service cloud.firestore {
 
     function isValidWholesaler(data) {
       return data.keys().hasAll(['ownerUid', 'businessName', 'address', 'active', 'updatedAt'])
-        && data.keys().hasOnly(['ownerUid', 'businessName', 'phone', 'address', 'active', 'updatedAt'])
+        && data.keys().hasOnly(['ownerUid', 'businessName', 'phone', 'address', 'active', 'approvalStatus', 'updatedAt'])
         && isValidId(data.ownerUid)
         && data.businessName is string && data.businessName.size() >= 1 && data.businessName.size() <= 140
         && isOptString(data, 'phone', 40)
         && data.address is string && data.address.size() >= 1 && data.address.size() <= 300
         && data.active is bool
+        && (!('approvalStatus' in data) || data.approvalStatus in ['pending', 'approved', 'rejected'])
         && data.updatedAt is timestamp;
     }
 
@@ -625,25 +630,66 @@ service cloud.firestore {
     // Only non-sensitive sellable fields (excludes email & costPrice).
     // ------------------------------------------------------------------
     match /wholesalers/{wholesalerId} {
-      allow get: if isValidId(wholesalerId) && (isOwner(wholesalerId) || (isVerified() && existing().active == true));
-      allow list: if isVerified() && (resource.data.active == true || resource.data.ownerUid == request.auth.uid);
+      allow get: if isValidId(wholesalerId) && (isOwner(wholesalerId) || isPlatformAdmin() || (isVerified() && existing().active == true));
+      allow list: if isPlatformAdmin() || (isVerified() && (resource.data.active == true || resource.data.ownerUid == request.auth.uid));
       allow create: if isValidId(wholesalerId)
         && isOwner(wholesalerId)
         && isValidWholesaler(incoming())
         && incoming().ownerUid == request.auth.uid
-        && incoming().updatedAt == request.time;
+        && incoming().updatedAt == request.time
+        && (
+          isPlatformAdmin()
+          || (incoming().active == false && incoming().approvalStatus == 'pending')
+        );
       allow update: if isValidId(wholesalerId)
-        && isOwner(wholesalerId)
         && isValidWholesaler(incoming())
         && incoming().ownerUid == existing().ownerUid
         && incoming().updatedAt == request.time
-        && incoming().diff(existing()).affectedKeys().hasOnly(['businessName', 'phone', 'address', 'active', 'updatedAt']);
+        && (
+          (
+            isPlatformAdmin()
+            && incoming().diff(existing()).affectedKeys().hasOnly(['approvalStatus', 'active', 'updatedAt'])
+            && (
+              (incoming().approvalStatus == 'approved' && incoming().active == true)
+              || (incoming().approvalStatus in ['pending', 'rejected'] && incoming().active == false)
+            )
+          )
+          || (
+            isOwner(wholesalerId)
+            && incoming().diff(existing()).affectedKeys().hasOnly(['businessName', 'phone', 'address', 'active', 'approvalStatus', 'updatedAt'])
+            && (
+              isPlatformAdmin()
+              || (
+                incoming().active == existing().active
+                && incoming().diff(existing()).affectedKeys().hasOnly(['businessName', 'phone', 'address', 'updatedAt'])
+              )
+              || (
+                incoming().active == false
+                && (!('approvalStatus' in incoming()) || incoming().approvalStatus in ['pending', 'rejected'])
+              )
+            )
+          )
+        );
       allow delete: if isValidId(wholesalerId) && isOwner(wholesalerId);
 
       // Published sellable catalog items strictly scoped to this seller (excludes costPrice)
       match /catalog/{productId} {
-        allow get: if isValidId(wholesalerId) && isValidId(productId) && (isOwner(wholesalerId) || (isVerified() && existing().active == true));
-        allow list: if isVerified() && (resource.data.active == true || resource.data.ownerUid == request.auth.uid);
+        allow get: if isValidId(wholesalerId) && isValidId(productId) && (
+          isOwner(wholesalerId)
+          || isPlatformAdmin()
+          || (
+            isVerified()
+            && existing().active == true
+            && get(/databases/$(database)/documents/wholesalers/$(wholesalerId)).data.active == true
+          )
+        );
+        allow list: if isOwner(wholesalerId)
+          || isPlatformAdmin()
+          || (
+            isVerified()
+            && resource.data.active == true
+            && get(/databases/$(database)/documents/wholesalers/$(wholesalerId)).data.active == true
+          );
         allow create: if isValidId(wholesalerId)
           && isValidId(productId)
           && isOwner(wholesalerId)
@@ -686,7 +732,8 @@ service cloud.firestore {
         && incoming().status == 'pending'
         && incoming().createdAt == request.time
         && incoming().updatedAt == request.time
-        && exists(/databases/$(database)/documents/wholesalers/$(incoming().wholesalerUid));
+        && exists(/databases/$(database)/documents/wholesalers/$(incoming().wholesalerUid))
+        && get(/databases/$(database)/documents/wholesalers/$(incoming().wholesalerUid)).data.active == true;
       allow update: if isValidId(orderId)
         && isVerified()
         && isValidOnlineOrder(incoming())

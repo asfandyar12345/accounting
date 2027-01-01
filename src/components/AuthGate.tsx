@@ -1,8 +1,8 @@
-import { BookOpenCheck, Cloud, HardDrive, ShieldCheck } from 'lucide-react';
+import { BookOpenCheck, Cloud, ShieldCheck } from 'lucide-react';
 import { useLedger } from '../context/LedgerContext';
 
 export function AuthGate() {
-  const { signInGoogle, enterSandboxMode } = useLedger();
+  const { signInGoogle } = useLedger();
 
   return (
     <div className="min-h-screen bg-slate-50 flex items-center justify-center p-3 sm:p-6">
@@ -34,16 +34,9 @@ export function AuthGate() {
               <Cloud className="w-4 h-4" />
               Sign in with Google (Cloud Sync)
             </button>
-            <button
-              onClick={() => enterSandboxMode(true)}
-              className="w-full py-2.5 px-4 bg-white hover:bg-slate-50 text-slate-900 border border-slate-300 text-sm font-medium rounded-lg transition-colors flex items-center justify-center gap-2.5"
-            >
-              <HardDrive className="w-4 h-4" />
-              Open Offline Sandbox with Sample Books
-            </button>
             <p className="text-xs text-slate-500 pt-1">
-              Sandbox runs 100% locally in IndexedDB. Google Sign-In enables Cloud Firestore sync
-              and online ordering with registered wholesalers.
+              Sign in with Google to access your private Cloud Firestore workspace and online
+              ordering with registered wholesalers.
             </p>
           </div>
         </div>

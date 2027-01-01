@@ -14,7 +14,7 @@ export function round2(value: number): number {
   return Math.round((value + Number.EPSILON) * 100) / 100;
 }
 
-export function formatCurrency(amount: number, _currency = 'USD'): string {
+export function formatCurrency(amount: number, _currency = 'PKR'): string {
   const safe = Number.isFinite(amount) ? amount : 0;
   return new Intl.NumberFormat('en-US', {
     minimumFractionDigits: 2,

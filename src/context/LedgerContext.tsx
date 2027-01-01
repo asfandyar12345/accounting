@@ -12,6 +12,7 @@ import {
 } from '../lib/accountingEngine';
 import {
   auth,
+  BOOTSTRAPPED_ADMIN_EMAIL,
   db,
   signInWithGooglePopup,
   signOutAccount,
@@ -21,7 +22,9 @@ import {
   createOnlineOrderRemote,
   ensureTenantDocument,
   ensureWholesalerDocument,
+  fetchAllWholesalersForAdmin,
   fetchBusinessProfile,
+  fetchMyWholesalerStatus,
   fetchOnlineOrdersForUser,
   fetchWholesalerCatalog,
   fetchWholesalersDirectory,
@@ -30,6 +33,7 @@ import {
   saveBusinessProfileRemote,
   syncWholesalerCatalogItem,
   updateOnlineOrderStatusRemote,
+  updateWholesalerApprovalRemote,
 } from '../lib/firestoreSync';
 import {
   getDeviceId,
@@ -67,6 +71,7 @@ import {
   type TradeDocument,
   type UserRole,
   type Wholesaler,
+  type WholesalerApprovalStatus,
   type WholesalerCatalogItem,
   type WorkspaceSnapshot,
 } from '../types/accounting';
@@ -94,6 +99,7 @@ interface LedgerContextValue {
   conflicts: SyncConflict[];
   lastSyncedAt: string | null;
   toasts: ToastMessage[];
+  pushToast: (tone: ToastMessage['tone'], text: string) => void;
   dismissToast: (id: string) => void;
   setSimulatedOffline: (offline: boolean) => void;
   enterSandboxMode: (loadSample?: boolean) => void;
@@ -116,7 +122,12 @@ interface LedgerContextValue {
     isOnlineWholesaler: boolean;
     isLicensedPharmacist: boolean;
   }) => Promise<boolean>;
+  isPlatformAdmin: boolean;
+  myWholesalerStatus: Wholesaler | null;
+  approvalRequests: Wholesaler[];
   refreshWholesalers: () => Promise<void>;
+  refreshApprovalRequests: () => Promise<void>;
+  reviewWholesalerRegistration: (wholesalerUid: string, status: WholesalerApprovalStatus) => Promise<boolean>;
   loadSellerCatalog: (sellerUid: string) => Promise<WholesalerCatalogItem[]>;
   submitOnlineOrder: (input: {
     wholesaler: Wholesaler;
@@ -159,6 +170,86 @@ interface LedgerContextValue {
 
 const LedgerContext = createContext<LedgerContextValue | null>(null);
 
+function overlayPendingMutations(
+  pulled: WorkspaceSnapshot,
+  mutations: OutboxMutation[]
+): WorkspaceSnapshot {
+  if (mutations.length === 0) return pulled;
+  const next: WorkspaceSnapshot = {
+    ...pulled,
+    products: [...pulled.products],
+    contacts: [...pulled.contacts],
+    categories: [...pulled.categories],
+    taxRates: [...pulled.taxRates],
+    accounts: [...pulled.accounts],
+    documents: [...pulled.documents],
+    payments: [...pulled.payments],
+    stockAdjustments: [...pulled.stockAdjustments],
+    journalEntries: [...pulled.journalEntries],
+    counters: [...pulled.counters],
+    auditLogs: [...pulled.auditLogs],
+  };
+
+  for (const mut of mutations) {
+    if (mut.status === 'conflict' || mut.collection === 'onlineOrders') continue;
+    if (mut.collection === 'settings') {
+      if (mut.operation !== 'delete') {
+        next.settings = { ...next.settings, ...(mut.payload as Partial<WorkspaceSnapshot['settings']>) };
+      }
+      continue;
+    }
+
+    const col = mut.collection;
+    const applyTo = <T extends { id: string }>(arr: T[]): T[] => {
+      if (mut.operation === 'delete') return arr.filter((item) => item.id !== mut.docId);
+      const idx = arr.findIndex((item) => item.id === mut.docId);
+      if (idx >= 0) {
+        const copy = [...arr];
+        copy[idx] = { ...copy[idx], ...(mut.payload as Partial<T>) };
+        return copy;
+      }
+      return [{ ...(mut.payload as T), id: mut.docId }, ...arr];
+    };
+
+    switch (col) {
+      case 'products':
+        next.products = applyTo(next.products);
+        break;
+      case 'contacts':
+        next.contacts = applyTo(next.contacts);
+        break;
+      case 'categories':
+        next.categories = applyTo(next.categories);
+        break;
+      case 'taxRates':
+        next.taxRates = applyTo(next.taxRates);
+        break;
+      case 'accounts':
+        next.accounts = applyTo(next.accounts);
+        break;
+      case 'documents':
+        next.documents = applyTo(next.documents);
+        break;
+      case 'payments':
+        next.payments = applyTo(next.payments);
+        break;
+      case 'stockAdjustments':
+        next.stockAdjustments = applyTo(next.stockAdjustments);
+        break;
+      case 'journalEntries':
+        next.journalEntries = applyTo(next.journalEntries);
+        break;
+      case 'counters':
+        next.counters = applyTo(next.counters);
+        break;
+      case 'auditLogs':
+        next.auditLogs = applyTo(next.auditLogs);
+        break;
+    }
+  }
+  return next;
+}
+
 export function LedgerProvider({ children }: { children: React.ReactNode }) {
   const [mode, setMode] = useState<WorkspaceMode>('unselected');
   const [authReady, setAuthReady] = useState(false);
@@ -175,10 +266,17 @@ export function LedgerProvider({ children }: { children: React.ReactNode }) {
   const [conflicts, setConflicts] = useState<SyncConflict[]>([]);
   const [lastSyncedAt, setLastSyncedAt] = useState<string | null>(null);
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
+  const [myWholesalerStatus, setMyWholesalerStatus] = useState<Wholesaler | null>(null);
+  const [approvalRequests, setApprovalRequests] = useState<Wholesaler[]>([]);
 
   const isOnline = networkOnline && !simulatedOffline;
   const role: UserRole = mode === 'cloud' ? cloudRole : sandboxRole;
   const permissions = useMemo(() => ROLE_PERMISSIONS[role], [role]);
+  const isPlatformAdmin = Boolean(
+    mode === 'cloud' &&
+      user?.emailVerified &&
+      user?.email?.toLowerCase() === BOOTSTRAPPED_ADMIN_EMAIL.toLowerCase()
+  );
   const actorUid = mode === 'cloud' && user ? user.uid : 'local-sandbox';
   const storageScope = mode === 'cloud' && user ? user.uid : mode === 'sandbox' ? 'sandbox' : null;
   const hydratedScopeRef = useRef<string | null>(null);
@@ -243,6 +341,8 @@ export function LedgerProvider({ children }: { children: React.ReactNode }) {
     const unsub = onAuthStateChanged(auth, async (fbUser) => {
       if (!fbUser) {
         setUser(null);
+        setMyWholesalerStatus(null);
+        setApprovalRequests([]);
         setAuthReady(true);
         return;
       }
@@ -254,6 +354,8 @@ export function LedgerProvider({ children }: { children: React.ReactNode }) {
       setOutbox([]);
       setConflicts([]);
       setLastSyncedAt(null);
+      setMyWholesalerStatus(null);
+      setApprovalRequests([]);
       setUser(fbUser);
       setCloudRole('Admin');
       setMode('cloud');
@@ -293,18 +395,29 @@ export function LedgerProvider({ children }: { children: React.ReactNode }) {
           await ensureWholesalerDocument(profile).catch(() => {});
         }
 
-        const [pulled, wholesalers, onlineOrders] = await Promise.all([
+        const isAdminAccount = Boolean(
+          fbUser.emailVerified &&
+            fbUser.email?.toLowerCase() === BOOTSTRAPPED_ADMIN_EMAIL.toLowerCase()
+        );
+
+        const [pulled, wholesalers, onlineOrders, ownWholesaler, pendingApprovals] = await Promise.all([
           pullWorkspaceFromFirestore(fbUser.uid, baseFallback),
           fetchWholesalersDirectory().catch(() => [] as Wholesaler[]),
           fetchOnlineOrdersForUser(fbUser.uid).catch(() => [] as OnlineOrder[]),
+          fetchMyWholesalerStatus(fbUser.uid).catch(() => null),
+          isAdminAccount
+            ? fetchAllWholesalersForAdmin().catch(() => [] as Wholesaler[])
+            : Promise.resolve([] as Wholesaler[]),
         ]);
 
         // Confirm user hasn't switched accounts mid-flight
         if (auth.currentUser?.uid !== fbUser.uid) return;
 
         hydratedScopeRef.current = fbUser.uid;
+        setMyWholesalerStatus(ownWholesaler);
+        setApprovalRequests(pendingApprovals);
         setData({
-          ...pulled,
+          ...overlayPendingMutations(pulled, localOutbox),
           businessProfile: profile || undefined,
           wholesalers,
           onlineOrders,
@@ -359,27 +472,28 @@ export function LedgerProvider({ children }: { children: React.ReactNode }) {
     setIsSyncing(true);
     try {
       const pending = outboxRef.current.filter((m) => m.status === 'pending' || m.status === 'failed');
+      const attemptedIds = new Set(pending.map((m) => m.id));
       const flushResult = await flushOutboxQueue(pending, conflictsRef.current, user.uid);
-      setOutbox(flushResult.remaining);
+      const newlyQueued = outboxRef.current.filter((m) => !attemptedIds.has(m.id));
+      const nextOutbox = [...flushResult.remaining, ...newlyQueued];
+      setOutbox(nextOutbox);
       setConflicts(flushResult.conflicts);
-
-      if (flushResult.reconciledDocNumbers.length > 0) {
-        setData((prev) => ({
-          ...prev,
-          documents: prev.documents.map((d) => {
-            const match = flushResult.reconciledDocNumbers.find((r) => r.docId === d.id);
-            return match
-              ? { ...d, provisionalNumber: d.docNumber, docNumber: match.newNumber, isProvisional: false }
-              : d;
-          }),
-        }));
-      }
 
       const [pulled, wholesalers, onlineOrders] = await Promise.all([
         pullWorkspaceFromFirestore(user.uid, dataRef.current),
         fetchWholesalersDirectory().catch(() => dataRef.current.wholesalers || []),
         fetchOnlineOrdersForUser(user.uid).catch(() => dataRef.current.onlineOrders || []),
       ]);
+      // Overlay any failed, pending, or mid-sync queued mutations so local edits never disappear
+      const mergedPulled = overlayPendingMutations(pulled, nextOutbox);
+      if (flushResult.reconciledDocNumbers.length > 0) {
+        mergedPulled.documents = mergedPulled.documents.map((d) => {
+          const match = flushResult.reconciledDocNumbers.find((r) => r.docId === d.id);
+          return match
+            ? { ...d, provisionalNumber: d.docNumber, docNumber: match.newNumber, isProvisional: false }
+            : d;
+        });
+      }
       // Preserve any already-fetched per-seller catalog metadata
       const existingCatalogMap = new Map(
         (dataRef.current.wholesalers || []).map((w) => [w.ownerUid, w.catalog || []])
@@ -389,15 +503,18 @@ export function LedgerProvider({ children }: { children: React.ReactNode }) {
         catalog: existingCatalogMap.get(w.ownerUid) || [],
       }));
       setData({
-        ...pulled,
+        ...mergedPulled,
         businessProfile: dataRef.current.businessProfile,
         wholesalers: mergedWholesalers,
         onlineOrders,
       });
       setLastSyncedAt(new Date().toISOString());
 
+      const failedCount = nextOutbox.filter((m) => m.status === 'failed').length;
       if (flushResult.conflicts.length > conflictsRef.current.length) {
         pushToast('warning', 'Sync paused on version conflict(s). Review in Sync Center.');
+      } else if (failedCount > 0) {
+        pushToast('warning', `${failedCount} change(s) could not sync to Cloud yet and remain saved locally.`);
       } else {
         pushToast(
           'success',
@@ -513,6 +630,8 @@ export function LedgerProvider({ children }: { children: React.ReactNode }) {
     setOutbox([]);
     setConflicts([]);
     setLastSyncedAt(null);
+    setMyWholesalerStatus(null);
+    setApprovalRequests([]);
   }, [mode]);
 
   const loadSampleData = useCallback(() => {
@@ -670,17 +789,23 @@ export function LedgerProvider({ children }: { children: React.ReactNode }) {
         updatedAt: now,
       };
 
+      const alreadyApproved = Boolean(
+        isPlatformAdmin || myWholesalerStatus?.approvalStatus === 'approved' || myWholesalerStatus?.active
+      );
+      const nextApprovalStatus: WholesalerApprovalStatus = alreadyApproved ? 'approved' : 'pending';
       const selfWholesaler: Wholesaler = {
         ownerUid: actorUid,
         businessName: profile.businessName,
         phone: profile.phone,
         address: profile.address,
-        active: profile.isOnlineWholesaler,
+        active: profile.isOnlineWholesaler && alreadyApproved,
+        approvalStatus: nextApprovalStatus,
         updatedAt: now,
       };
 
       setData((prev) => {
         const others = (prev.wholesalers || []).filter((w) => w.ownerUid !== actorUid);
+        const includeSelf = profile.isOnlineWholesaler && alreadyApproved;
         return {
           ...prev,
           businessProfile: profile,
@@ -693,9 +818,24 @@ export function LedgerProvider({ children }: { children: React.ReactNode }) {
             updatedAt: now,
             updatedBy: actorUid,
           },
-          wholesalers: profile.isOnlineWholesaler ? [selfWholesaler, ...others] : others,
+          wholesalers: includeSelf ? [selfWholesaler, ...others] : others,
         };
       });
+
+      if (profile.isOnlineWholesaler) {
+        setMyWholesalerStatus(selfWholesaler);
+      } else if (myWholesalerStatus) {
+        setMyWholesalerStatus({
+          ...myWholesalerStatus,
+          businessName: profile.businessName,
+          phone: profile.phone,
+          address: profile.address,
+          active: false,
+          approvalStatus:
+            myWholesalerStatus.approvalStatus === 'rejected' ? 'rejected' : 'pending',
+          updatedAt: now,
+        });
+      }
 
       if (mode === 'cloud' && isOnline && user) {
         try {
@@ -706,15 +846,87 @@ export function LedgerProvider({ children }: { children: React.ReactNode }) {
               products.slice(0, 100).map((p) => syncWholesalerCatalogItem(user.uid, p, true))
             );
           }
+          const [refreshedOwn, refreshedDirectory, refreshedAll] = await Promise.all([
+            fetchMyWholesalerStatus(user.uid).catch(() => null),
+            fetchWholesalersDirectory().catch(() => null),
+            isPlatformAdmin ? fetchAllWholesalersForAdmin().catch(() => null) : Promise.resolve(null),
+          ]);
+          if (refreshedOwn) setMyWholesalerStatus(refreshedOwn);
+          if (refreshedDirectory) {
+            setData((prev) => ({ ...prev, wholesalers: refreshedDirectory }));
+          }
+          if (refreshedAll) setApprovalRequests(refreshedAll);
         } catch (err) {
           pushToast('warning', err instanceof Error ? err.message : 'Saved locally; cloud profile sync pending.');
         }
       }
 
-      pushToast('success', 'Business registration saved.');
+      if (profile.isOnlineWholesaler && !isPlatformAdmin && !alreadyApproved) {
+        pushToast('info', 'Wholesaler registration submitted for administrator approval.');
+      } else {
+        pushToast('success', 'Business registration saved.');
+      }
       return true;
     },
-    [actorUid, mode, isOnline, user, pushToast]
+    [actorUid, mode, isOnline, user, isPlatformAdmin, myWholesalerStatus, pushToast]
+  );
+
+  const refreshApprovalRequests = useCallback(async () => {
+    if (!isPlatformAdmin || mode !== 'cloud' || !isOnline) return;
+    try {
+      const items = await fetchAllWholesalersForAdmin();
+      setApprovalRequests(items);
+    } catch (err) {
+      pushToast('error', err instanceof Error ? err.message : 'Unable to load wholesaler approvals.');
+    }
+  }, [isPlatformAdmin, mode, isOnline, pushToast]);
+
+  const reviewWholesalerRegistration = useCallback(
+    async (wholesalerUid: string, status: WholesalerApprovalStatus): Promise<boolean> => {
+      if (!isPlatformAdmin) {
+        pushToast('error', 'Only the administrator can approve or reject wholesaler registrations.');
+        return false;
+      }
+      if (mode !== 'cloud' || !isOnline) {
+        pushToast('warning', 'You must be online to review wholesaler registrations.');
+        return false;
+      }
+      try {
+        await updateWholesalerApprovalRemote(wholesalerUid, status);
+        const now = new Date().toISOString();
+        setApprovalRequests((prev) =>
+          prev.map((item) =>
+            item.ownerUid === wholesalerUid
+              ? { ...item, approvalStatus: status, active: status === 'approved', updatedAt: now }
+              : item
+          )
+        );
+        if (wholesalerUid === actorUid) {
+          setMyWholesalerStatus((prev) =>
+            prev
+              ? { ...prev, approvalStatus: status, active: status === 'approved', updatedAt: now }
+              : prev
+          );
+        }
+        const refreshedDirectory = await fetchWholesalersDirectory().catch(() => null);
+        if (refreshedDirectory) {
+          setData((prev) => ({ ...prev, wholesalers: refreshedDirectory }));
+        }
+        pushToast(
+          'success',
+          status === 'approved'
+            ? 'Wholesaler approved and activated in Online Order.'
+            : status === 'rejected'
+            ? 'Wholesaler registration rejected.'
+            : 'Wholesaler moved back to pending approval.'
+        );
+        return true;
+      } catch (err) {
+        pushToast('error', err instanceof Error ? err.message : 'Failed to update approval status.');
+        return false;
+      }
+    },
+    [isPlatformAdmin, mode, isOnline, actorUid, pushToast]
   );
 
   const refreshWholesalers = useCallback(async () => {
@@ -880,10 +1092,17 @@ export function LedgerProvider({ children }: { children: React.ReactNode }) {
       const record: Product = {
         ...input,
         id,
-        sku: input.sku?.trim() || existing?.sku || 'ITEM',
-        unit: input.unit?.trim() || existing?.unit || 'pcs',
-        categoryName: category?.name || input.categoryName || '',
-        version: existing ? existing.version + 1 : 1,
+        name: input.name.trim().slice(0, 140),
+        sku: (input.sku?.trim() || existing?.sku || 'ITEM').slice(0, 48),
+        unit: (input.unit?.trim() || existing?.unit || 'pcs').slice(0, 20),
+        categoryId: (input.categoryId || existing?.categoryId || 'cat-general').slice(0, 128),
+        categoryName: (category?.name || input.categoryName || existing?.categoryName || 'General').slice(0, 80),
+        costPrice: Math.max(0, Number(input.costPrice) || 0),
+        salePrice: Math.max(0, Number(input.salePrice) || 0),
+        discountPercent: Math.min(100, Math.max(0, Number(input.discountPercent) || 0)),
+        stockQty: Number(input.stockQty) || 0,
+        reorderLevel: Math.max(0, Number(input.reorderLevel) || 0),
+        version: Math.max(1, Math.trunc(existing ? existing.version + 1 : 1)),
         deviceId: getDeviceId(),
         updatedAt: new Date().toISOString(),
         updatedBy: actorUid,
@@ -1333,6 +1552,7 @@ export function LedgerProvider({ children }: { children: React.ReactNode }) {
     conflicts,
     lastSyncedAt,
     toasts,
+    pushToast,
     dismissToast,
     setSimulatedOffline,
     enterSandboxMode,
@@ -1346,7 +1566,12 @@ export function LedgerProvider({ children }: { children: React.ReactNode }) {
     simulateTestConflict,
     updateSettings,
     saveBusinessProfile,
+    isPlatformAdmin,
+    myWholesalerStatus,
+    approvalRequests,
     refreshWholesalers,
+    refreshApprovalRequests,
+    reviewWholesalerRegistration,
     loadSellerCatalog,
     submitOnlineOrder,
     updateOnlineOrderStatus,
