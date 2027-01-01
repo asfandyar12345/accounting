@@ -3,6 +3,22 @@ import { getAuth, GoogleAuthProvider, signInWithPopup, signOut } from 'firebase/
 import { doc, getDocFromServer, getFirestore } from 'firebase/firestore';
 import firebaseConfig from '../../firebase-applet-config.json';
 
+const requiredConfigFields = [
+  'projectId',
+  'appId',
+  'apiKey',
+  'authDomain',
+  'firestoreDatabaseId',
+  'storageBucket',
+  'messagingSenderId',
+] as const;
+
+for (const field of requiredConfigFields) {
+  if (!firebaseConfig[field]) {
+    throw new Error(`Missing Firebase configuration field: ${field}`);
+  }
+}
+
 const app = initializeApp(firebaseConfig);
 export const db = getFirestore(app, firebaseConfig.firestoreDatabaseId);
 export const auth = getAuth(app);
