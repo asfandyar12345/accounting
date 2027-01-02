@@ -589,7 +589,7 @@ export function ReportsView() {
         name: 'Customers',
         rows: customerReport.map((r) => ({
           Customer: r.name,
-          Phone: r.phone,
+          'WhatsApp Number': r.phone,
           Email: r.email,
           Invoices: r.docCount,
           NetSales: r.totalAmount,
@@ -602,7 +602,7 @@ export function ReportsView() {
         name: 'Vendors',
         rows: vendorReport.map((r) => ({
           Vendor: r.name,
-          Phone: r.phone,
+          'WhatsApp Number': r.phone,
           Email: r.email,
           Bills: r.docCount,
           NetPurchases: r.totalAmount,

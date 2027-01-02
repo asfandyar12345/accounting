@@ -1,6 +1,7 @@
 import { BookOpenCheck, LogOut, ShieldCheck } from 'lucide-react';
 import { useEffect, useState } from 'react';
 import { useLedger } from '../context/LedgerContext';
+import { INVALID_PHONE_ERROR, isValidPhoneNumber } from '../lib/phoneUtils';
 
 export function OnboardingForm() {
   const { mode, user, data, saveBusinessProfile, signOutWorkspace } = useLedger();
@@ -46,8 +47,13 @@ export function OnboardingForm() {
       setError('Please enter your business name, email, and address.');
       return;
     }
-    if (isOnlineWholesaler && !phone.trim()) {
-      setError('Please enter your phone number so buyers can contact you for online orders.');
+    const trimmedPhone = phone.trim();
+    if (isOnlineWholesaler && !trimmedPhone) {
+      setError('Please enter your WhatsApp number so buyers can contact you for online orders.');
+      return;
+    }
+    if (trimmedPhone && !isValidPhoneNumber(trimmedPhone)) {
+      setError(INVALID_PHONE_ERROR);
       return;
     }
     if (!isLicensedPharmacist) {
@@ -151,17 +157,18 @@ export function OnboardingForm() {
 
             <div>
               <label className="block text-xs font-medium text-slate-700 mb-1.5">
-                Phone Number {isOnlineWholesaler && <span className="text-red-600">*</span>}
+                WhatsApp Number {isOnlineWholesaler && <span className="text-red-600">*</span>}
               </label>
               <input
                 type="tel"
+                inputMode="numeric"
                 required={isOnlineWholesaler}
                 value={phone}
                 onChange={(e) => {
                   setPhone(e.target.value);
                   if (error) setError(null);
                 }}
-                placeholder="+92 300 0000000"
+                placeholder="03001234567"
                 className="w-full px-3.5 py-2.5 text-sm border border-slate-300 rounded-lg font-mono focus:outline-none focus:ring-2 focus:ring-teal-600 focus:border-teal-600"
               />
             </div>

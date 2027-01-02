@@ -43,7 +43,7 @@ export function generateTradeDocPdf(
   const partyMetaLines: string[] = [];
   if (party.address) partyMetaLines.push(party.address);
   const contactLine = [
-    party.phone ? `Tel: ${party.phone}` : '',
+    party.phone ? `WhatsApp: ${party.phone}` : '',
     party.email || '',
   ]
     .filter(Boolean)

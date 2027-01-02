@@ -1,6 +1,7 @@
 import { ShieldCheck } from 'lucide-react';
 import { useEffect, useState } from 'react';
 import { useLedger } from '../context/LedgerContext';
+import { INVALID_PHONE_ERROR, isValidPhoneNumber } from '../lib/phoneUtils';
 
 export function SettingsView() {
   const {
@@ -10,7 +11,6 @@ export function SettingsView() {
     data,
     isPlatformAdmin,
     myWholesalerStatus,
-    updateSettings,
     saveBusinessProfile,
   } = useLedger();
   const isCloudEmailLocked = mode === 'cloud' && Boolean(user?.email);
@@ -33,37 +33,30 @@ export function SettingsView() {
   const [savingProfile, setSavingProfile] = useState(false);
   const [profileError, setProfileError] = useState<string | null>(null);
 
-  const [currency, setCurrency] = useState(data.settings.currency || 'PKR');
-  const [invoicePrefix, setInvoicePrefix] = useState(data.settings.invoicePrefix);
-  const [quotePrefix, setQuotePrefix] = useState(data.settings.quotePrefix);
-  const [billPrefix, setBillPrefix] = useState(data.settings.billPrefix);
-
   useEffect(() => {
     if (isCloudEmailLocked && user?.email) {
       setEmail(user.email);
     }
   }, [isCloudEmailLocked, user?.email]);
 
-  const handleSaveOrg = (e: React.FormEvent) => {
-    e.preventDefault();
-    updateSettings({
-      currency: currency.toUpperCase(),
-      defaultTaxInclusive: false,
-      invoicePrefix: invoicePrefix.toUpperCase(),
-      quotePrefix: quotePrefix.toUpperCase(),
-      billPrefix: billPrefix.toUpperCase(),
-    });
-  };
-
   const handleSaveRegistration = async (e: React.FormEvent) => {
     e.preventDefault();
     setProfileError(null);
+    const trimmedPhone = phone.trim();
+    if (isOnlineWholesaler && !trimmedPhone) {
+      setProfileError('WhatsApp number is required for online/wholesaler listings.');
+      return;
+    }
+    if (trimmedPhone && !isValidPhoneNumber(trimmedPhone)) {
+      setProfileError(INVALID_PHONE_ERROR);
+      return;
+    }
     setSavingProfile(true);
     try {
       const result = await saveBusinessProfile({
         businessName,
         email: isCloudEmailLocked && user?.email ? user.email : email,
-        phone,
+        phone: trimmedPhone,
         address,
         isOnlineWholesaler,
         isLicensedPharmacist: true,
@@ -81,15 +74,15 @@ export function SettingsView() {
       <div>
         <h1 className="text-2xl font-semibold tracking-tight text-slate-900">Settings</h1>
         <p className="mt-1 text-sm text-slate-500">
-          Business profile, online wholesaler listing, and document numbering
+          Business profile and online wholesaler listing
         </p>
       </div>
 
-      <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
+      <div className="space-y-6">
         {/* Business Registration & Wholesaler Opt-in */}
         <form
           onSubmit={handleSaveRegistration}
-          className="lg:col-span-7 bg-white border border-slate-200 rounded-xl p-4 sm:p-6 space-y-4"
+          className="bg-white border border-slate-200 rounded-xl p-4 sm:p-6 space-y-4 max-w-3xl"
         >
           <h2 className="text-base font-semibold text-slate-900">
             Business & Wholesaler Profile
@@ -130,16 +123,18 @@ export function SettingsView() {
             </div>
             <div>
               <label className="block text-xs font-medium text-slate-600 mb-1">
-                Phone Number {isOnlineWholesaler && <span className="text-red-600">*</span>}
+                WhatsApp Number {isOnlineWholesaler && <span className="text-red-600">*</span>}
               </label>
               <input
                 type="tel"
+                inputMode="numeric"
                 required={isOnlineWholesaler}
                 value={phone}
                 onChange={(e) => {
                   setPhone(e.target.value);
                   if (profileError) setProfileError(null);
                 }}
+                placeholder="03001234567"
                 className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg font-mono"
               />
             </div>
@@ -162,7 +157,7 @@ export function SettingsView() {
               className="mt-0.5 h-4 w-4 rounded border-slate-300 text-teal-700 focus:ring-teal-600"
             />
             <span className="text-sm text-slate-800">
-              I am online/whole seller (lists my business name, phone, address, and inventory in Online Order)
+              I am online/whole seller (lists my business name, WhatsApp number, address, and inventory in Online Order)
             </span>
           </label>
 
@@ -206,66 +201,6 @@ export function SettingsView() {
             {savingProfile ? 'Saving…' : 'Save Registration Profile'}
           </button>
         </form>
-
-        {/* Numbering & Data Controls */}
-        <div className="lg:col-span-5 space-y-6">
-          <form
-            onSubmit={handleSaveOrg}
-            className="bg-white border border-slate-200 rounded-xl p-4 sm:p-6 space-y-4"
-          >
-            <h2 className="text-base font-semibold text-slate-900">Currency & Numbering</h2>
-            <div className="grid grid-cols-2 gap-3">
-              <div className="col-span-2">
-                <label className="block text-xs font-medium text-slate-600 mb-1">
-                  Base Currency (ISO)
-                </label>
-                <input
-                  value={currency}
-                  maxLength={3}
-                  onChange={(e) => setCurrency(e.target.value)}
-                  disabled={!permissions.canManageSettings}
-                  className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg font-mono uppercase disabled:bg-slate-50"
-                />
-              </div>
-              <div>
-                <label className="block text-xs font-medium text-slate-600 mb-1">Invoice Prefix</label>
-                <input
-                  value={invoicePrefix}
-                  onChange={(e) => setInvoicePrefix(e.target.value)}
-                  disabled={!permissions.canManageSettings}
-                  className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg font-mono disabled:bg-slate-50"
-                />
-              </div>
-              <div>
-                <label className="block text-xs font-medium text-slate-600 mb-1">
-                  Quote / Bill Prefixes
-                </label>
-                <div className="grid grid-cols-2 gap-2">
-                  <input
-                    value={quotePrefix}
-                    onChange={(e) => setQuotePrefix(e.target.value)}
-                    disabled={!permissions.canManageSettings}
-                    className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg font-mono disabled:bg-slate-50"
-                  />
-                  <input
-                    value={billPrefix}
-                    onChange={(e) => setBillPrefix(e.target.value)}
-                    disabled={!permissions.canManageSettings}
-                    className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg font-mono disabled:bg-slate-50"
-                  />
-                </div>
-              </div>
-            </div>
-            {permissions.canManageSettings && (
-              <button
-                type="submit"
-                className="px-4 py-2 text-xs font-medium text-white bg-slate-900 rounded-lg hover:bg-slate-800"
-              >
-                Save Numbering
-              </button>
-            )}
-          </form>
-        </div>
       </div>
 
       {/* Audit Log */}

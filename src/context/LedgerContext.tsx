@@ -45,6 +45,8 @@ import {
 import {
   DUPLICATE_ACCOUNT_PHONE_ERROR,
   DUPLICATE_CONTACT_PHONE_ERROR,
+  INVALID_PHONE_ERROR,
+  isValidPhoneNumber,
   normalizePhoneNumber,
 } from '../lib/phoneUtils';
 import {
@@ -1010,9 +1012,13 @@ export function LedgerProvider({ children }: { children: React.ReactNode }) {
         return { ok: false, error: msg };
       }
       if (input.isOnlineWholesaler && !resolvedPhone) {
-        const msg = 'Phone number is required for online/wholesaler listings.';
+        const msg = 'WhatsApp number is required for online/wholesaler listings.';
         pushToast('error', msg);
         return { ok: false, error: msg };
+      }
+      if (resolvedPhone && !isValidPhoneNumber(resolvedPhone)) {
+        pushToast('error', INVALID_PHONE_ERROR);
+        return { ok: false, error: INVALID_PHONE_ERROR };
       }
 
       const now = new Date().toISOString();
@@ -1309,6 +1315,11 @@ export function LedgerProvider({ children }: { children: React.ReactNode }) {
         pushToast('error', 'Enter a quantity for at least one product.');
         return null;
       }
+      const trimmedBuyerPhone = (input.buyerPhone || '').trim();
+      if (trimmedBuyerPhone && !isValidPhoneNumber(trimmedBuyerPhone)) {
+        pushToast('error', INVALID_PHONE_ERROR);
+        return null;
+      }
       const totalAmount = round2(input.items.reduce((s, item) => s + item.lineTotal, 0));
       const now = new Date().toISOString();
       const orderNumber = `ORD-${new Date().getFullYear()}-${String(Date.now()).slice(-5)}`;
@@ -1317,7 +1328,7 @@ export function LedgerProvider({ children }: { children: React.ReactNode }) {
         orderNumber,
         buyerUid: actorUid,
         buyerBusinessName: input.buyerBusinessName.trim(),
-        buyerPhone: (input.buyerPhone || '').trim(),
+        buyerPhone: trimmedBuyerPhone,
         buyerAddress: (input.buyerAddress || '').trim(),
         wholesalerUid: input.wholesaler.ownerUid,
         wholesalerName: input.wholesaler.businessName,
@@ -1620,7 +1631,12 @@ export function LedgerProvider({ children }: { children: React.ReactNode }) {
       input: Omit<Contact, 'id' | 'version' | 'updatedAt' | 'updatedBy' | 'deviceId'> & { id?: string }
     ): { ok: boolean; error?: string } => {
       const id = input.id || uid('cnt');
-      const normalizedPhone = normalizePhoneNumber(input.phone);
+      const trimmedPhone = (input.phone || '').trim();
+      if (trimmedPhone && !isValidPhoneNumber(trimmedPhone)) {
+        pushToast('error', INVALID_PHONE_ERROR);
+        return { ok: false, error: INVALID_PHONE_ERROR };
+      }
+      const normalizedPhone = normalizePhoneNumber(trimmedPhone);
 
       if (normalizedPhone) {
         const duplicate = dataRef.current.contacts.find(
@@ -1636,7 +1652,7 @@ export function LedgerProvider({ children }: { children: React.ReactNode }) {
       const record: Contact = {
         ...input,
         id,
-        phone: (input.phone || '').trim(),
+        phone: trimmedPhone,
         version: existing ? existing.version + 1 : 1,
         deviceId: getDeviceId(),
         updatedAt: new Date().toISOString(),

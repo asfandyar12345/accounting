@@ -1728,7 +1728,7 @@ export function DocumentsView({ mode, defaultFilter = 'all' }: Props) {
                 {partyName}
               </p>
               {partyAddress && <p className="text-[9px] break-words">{partyAddress}</p>}
-              {partyPhone && <p className="text-[9px]">Tel: {partyPhone}</p>}
+              {partyPhone && <p className="text-[9px]">WhatsApp: {partyPhone}</p>}
               {partyEmail && <p className="text-[9px] break-words">{partyEmail}</p>}
             </div>
 

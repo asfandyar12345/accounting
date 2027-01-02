@@ -2,7 +2,7 @@ import { Plus, Search, Trash2, X } from 'lucide-react';
 import { useEffect, useMemo, useState } from 'react';
 import { useLedger } from '../context/LedgerContext';
 import { formatCurrency, round2 } from '../lib/accountingEngine';
-import { normalizePhoneNumber } from '../lib/phoneUtils';
+import { INVALID_PHONE_ERROR, isValidPhoneNumber } from '../lib/phoneUtils';
 import type { Contact } from '../types/accounting';
 
 interface ContactsViewProps {
@@ -43,9 +43,9 @@ export function ContactsView({ mode = 'all' }: ContactsViewProps) {
     ? 'Vendors'
     : 'Customers & Vendors';
   const pageSubtitle = isCustomerMode
-    ? 'Add and manage customers with business name, phone number, and address'
+    ? 'Add and manage customers with business name, WhatsApp number, and address'
     : isVendorMode
-    ? 'Add and manage vendors with business name, phone number, and address'
+    ? 'Add and manage vendors with business name, WhatsApp number, and address'
     : 'Directory with live receivables and payables balances';
   const addButtonLabel = isCustomerMode
     ? 'New Customer'
@@ -113,7 +113,6 @@ export function ContactsView({ mode = 'all' }: ContactsViewProps) {
     setFormError(null);
     const trimmedName = name.trim();
     const trimmedPhone = phone.trim();
-    const normalizedPhone = normalizePhoneNumber(trimmedPhone);
     const trimmedEmail = email.trim();
 
     if (!trimmedName) {
@@ -122,10 +121,9 @@ export function ContactsView({ mode = 'all' }: ContactsViewProps) {
       pushToast('warning', msg);
       return;
     }
-    if (trimmedPhone && !/^0\d{10}$/.test(normalizedPhone)) {
-      const msg = 'Phone number must be 11 digits long and start with 0 (e.g. 03001234567).';
-      setFormError(msg);
-      pushToast('warning', msg);
+    if (trimmedPhone && !isValidPhoneNumber(trimmedPhone)) {
+      setFormError(INVALID_PHONE_ERROR);
+      pushToast('warning', INVALID_PHONE_ERROR);
       return;
     }
     if (trimmedEmail && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(trimmedEmail)) {
@@ -141,7 +139,7 @@ export function ContactsView({ mode = 'all' }: ContactsViewProps) {
       name: trimmedName,
       contactPerson: contactPerson.trim(),
       email: trimmedEmail,
-      phone: trimmedPhone ? normalizedPhone : '',
+      phone: trimmedPhone,
       address: address.trim(),
       taxNumber: taxNumber.trim(),
       openingBalance: editing?.openingBalance || 0,
@@ -277,7 +275,7 @@ export function ContactsView({ mode = 'all' }: ContactsViewProps) {
             <thead className="bg-slate-50 border-b border-slate-200 text-xs font-medium text-slate-500">
               <tr>
                 <th className="py-2.5 px-5">Business Name</th>
-                <th className="py-2.5 px-4">Phone Number</th>
+                <th className="py-2.5 px-4">WhatsApp Number</th>
                 <th className="py-2.5 px-4">Address</th>
                 <th className="py-2.5 px-4">Email</th>
                 {!isVendorMode && <th className="py-2.5 px-4 text-right">AR Due</th>}
@@ -404,7 +402,7 @@ export function ContactsView({ mode = 'all' }: ContactsViewProps) {
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
               <div>
                 <label className="block text-xs font-medium text-slate-600 mb-1">
-                  Phone Number (Optional)
+                  WhatsApp Number (Optional)
                 </label>
                 <input
                   type="tel"

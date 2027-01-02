@@ -51,7 +51,7 @@ function buildOrderWhatsAppUrl(order: OnlineOrder, currency: string): string {
     `*Online Order: ${order.orderNumber}*`,
     `To: ${order.wholesalerName}`,
     `From: ${order.buyerBusinessName}`,
-    order.buyerPhone ? `Buyer Phone: ${order.buyerPhone}` : '',
+    order.buyerPhone ? `Buyer WhatsApp Number: ${order.buyerPhone}` : '',
     order.buyerAddress ? `Delivery Address: ${order.buyerAddress}` : '',
     '',
     '*Items:*',
@@ -144,23 +144,10 @@ export function OnlineOrderView({ onNavigate }: OnlineOrderViewProps) {
     wholesalers[0]?.ownerUid || ''
   );
   const [orderLines, setOrderLines] = useState<OrderLineDraft[]>(() => [makeEmptyOrderLine()]);
-  const [buyerBusinessName, setBuyerBusinessName] = useState(
-    profile?.businessName || data.settings.businessName || ''
-  );
-  const [buyerPhone, setBuyerPhone] = useState(profile?.phone || data.settings.phone || '');
-  const [buyerAddress, setBuyerAddress] = useState(profile?.address || data.settings.address || '');
-  const [notes, setNotes] = useState('');
   const [submitting, setSubmitting] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
   const [loadingCatalog, setLoadingCatalog] = useState(false);
   const [lastOrder, setLastOrder] = useState<OnlineOrder | null>(null);
-
-  // Sync buyer details strictly to the currently authenticated user's profile
-  useEffect(() => {
-    setBuyerBusinessName(profile?.businessName || data.settings.businessName || '');
-    setBuyerPhone(profile?.phone || data.settings.phone || '');
-    setBuyerAddress(profile?.address || data.settings.address || '');
-  }, [profile?.uid, profile?.businessName, profile?.phone, profile?.address, data.settings.businessName, data.settings.phone, data.settings.address]);
 
   const effectiveSelectedUid = wholesalers.some((w) => w.ownerUid === selectedWholesalerUid)
     ? selectedWholesalerUid
@@ -324,16 +311,14 @@ export function OnlineOrderView({ onNavigate }: OnlineOrderViewProps) {
     try {
       const created = await submitOnlineOrder({
         wholesaler: selectedWholesaler,
-        buyerBusinessName: buyerBusinessName || profile?.businessName || 'Medical Store',
-        buyerPhone,
-        buyerAddress,
-        notes,
+        buyerBusinessName: profile?.businessName || data.settings.businessName || 'Medical Store',
+        buyerPhone: profile?.phone || data.settings.phone || '',
+        buyerAddress: profile?.address || data.settings.address || '',
         items: computedSummary.validItems,
       });
       if (created) {
         setLastOrder(created);
         setOrderLines([makeEmptyOrderLine()]);
-        setNotes('');
       }
     } finally {
       setSubmitting(false);
@@ -435,7 +420,7 @@ export function OnlineOrderView({ onNavigate }: OnlineOrderViewProps) {
                     <Phone className="w-4 h-4 text-teal-700 mt-0.5 shrink-0" />
                     <div className="min-w-0">
                       <p className="text-[11px] font-medium uppercase tracking-wide text-slate-500">
-                        Wholesaler Phone
+                        Wholesaler WhatsApp Number
                       </p>
                       <p className="text-sm font-mono font-medium text-slate-900 mt-0.5">
                         {selectedWholesaler.phone || 'Not provided'}
@@ -764,116 +749,52 @@ export function OnlineOrderView({ onNavigate }: OnlineOrderViewProps) {
                 </div>
               </div>
 
-              {/* Delivery Details & Summary */}
-              <div className="bg-white border border-slate-200 rounded-xl p-4 sm:p-6">
-                <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
-                  <div className="lg:col-span-8 space-y-4">
-                    <div className="flex items-center gap-2">
-                      <ClipboardList className="w-4 h-4 text-slate-500" />
-                      <h2 className="text-sm font-semibold text-slate-900">
-                        Order & Delivery Details
-                      </h2>
-                    </div>
-
-                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-                      <div>
-                        <label className="block text-xs font-medium text-slate-600 mb-1">
-                          Your Business Name
-                        </label>
-                        <input
-                          type="text"
-                          required
-                          value={buyerBusinessName}
-                          onChange={(e) => setBuyerBusinessName(e.target.value)}
-                          className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg"
-                        />
-                      </div>
-                      <div>
-                        <label className="block text-xs font-medium text-slate-600 mb-1">
-                          Your Phone
-                        </label>
-                        <input
-                          type="tel"
-                          value={buyerPhone}
-                          onChange={(e) => setBuyerPhone(e.target.value)}
-                          className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg font-mono"
-                        />
-                      </div>
-                      <div className="sm:col-span-2">
-                        <label className="block text-xs font-medium text-slate-600 mb-1">
-                          Delivery Address
-                        </label>
-                        <textarea
-                          rows={2}
-                          required
-                          value={buyerAddress}
-                          onChange={(e) => setBuyerAddress(e.target.value)}
-                          className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg"
-                        />
-                      </div>
-                      <div className="sm:col-span-2">
-                        <label className="block text-xs font-medium text-slate-600 mb-1">
-                          Notes (Optional)
-                        </label>
-                        <textarea
-                          rows={2}
-                          value={notes}
-                          onChange={(e) => setNotes(e.target.value)}
-                          placeholder="Delivery timing or special request"
-                          className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg"
-                        />
-                      </div>
-                    </div>
+              {/* Order Summary & Actions */}
+              <div className="bg-white border border-slate-200 rounded-xl p-4 sm:p-6 flex flex-col md:flex-row md:items-center justify-between gap-6">
+                <div className="flex flex-wrap items-center gap-6 text-sm">
+                  <div>
+                    <span className="text-xs uppercase tracking-wide text-slate-500 block">Items</span>
+                    <span className="font-mono font-medium text-slate-900 tabular-nums">
+                      {computedSummary.validItems.length}
+                    </span>
                   </div>
-
-                  <div className="lg:col-span-4 flex flex-col justify-between gap-4 lg:border-l lg:border-slate-200 lg:pl-6">
-                    <div className="space-y-2 text-sm">
-                      <h3 className="text-xs font-semibold uppercase tracking-wide text-slate-500">
-                        Order Summary
-                      </h3>
-                      <div className="flex items-center justify-between text-slate-600">
-                        <span>Items</span>
-                        <span className="font-mono tabular-nums">
-                          {computedSummary.validItems.length}
-                        </span>
-                      </div>
-                      <div className="flex items-center justify-between text-slate-600">
-                        <span>Subtotal</span>
-                        <span className="font-mono tabular-nums">
-                          {formatCurrency(computedSummary.grossTotal, currency)}
-                        </span>
-                      </div>
-                      {computedSummary.discountTotal > 0 && (
-                        <div className="flex items-center justify-between text-slate-600">
-                          <span>Discounts</span>
-                          <span className="font-mono tabular-nums">
-                            -{formatCurrency(computedSummary.discountTotal, currency)}
-                          </span>
-                        </div>
-                      )}
-                      <div className="flex items-center justify-between font-semibold text-slate-900 text-base pt-2 border-t border-slate-200">
-                        <span>Order Total</span>
-                        <span className="font-mono tabular-nums">
-                          {formatCurrency(computedSummary.orderTotal, currency)}
-                        </span>
-                      </div>
-                    </div>
-
-                    {computedSummary.hasUnmatchedLines && (
-                      <p className="text-xs text-amber-700 bg-amber-50 border border-amber-200 rounded-lg px-2.5 py-2">
-                        Select products from the chosen seller&apos;s catalog list. Unmatched entries are excluded.
-                      </p>
-                    )}
-
-                    <button
-                      type="submit"
-                      disabled={computedSummary.validItems.length === 0 || submitting}
-                      className="w-full py-2.5 px-4 text-sm font-medium text-white bg-teal-700 rounded-lg hover:bg-teal-800 disabled:bg-slate-300 disabled:cursor-not-allowed inline-flex items-center justify-center gap-2 transition-colors"
-                    >
-                      <Send className="w-4 h-4" />
-                      {submitting ? 'Submitting…' : 'Submit Online Order'}
-                    </button>
+                  <div>
+                    <span className="text-xs uppercase tracking-wide text-slate-500 block">Subtotal</span>
+                    <span className="font-mono font-medium text-slate-900 tabular-nums">
+                      {formatCurrency(computedSummary.grossTotal, currency)}
+                    </span>
                   </div>
+                  {computedSummary.discountTotal > 0 && (
+                    <div>
+                      <span className="text-xs uppercase tracking-wide text-slate-500 block">Discounts</span>
+                      <span className="font-mono font-medium text-emerald-700 tabular-nums">
+                        -{formatCurrency(computedSummary.discountTotal, currency)}
+                      </span>
+                    </div>
+                  )}
+                  <div className="pl-3 border-l border-slate-200">
+                    <span className="text-xs uppercase tracking-wide text-slate-500 block">Order Total</span>
+                    <span className="font-mono font-bold text-slate-900 text-lg tabular-nums">
+                      {formatCurrency(computedSummary.orderTotal, currency)}
+                    </span>
+                  </div>
+                </div>
+
+                <div className="flex flex-col sm:flex-row items-center gap-3 shrink-0">
+                  {computedSummary.hasUnmatchedLines && (
+                    <p className="text-xs text-amber-700 bg-amber-50 border border-amber-200 rounded-lg px-2.5 py-1.5 max-w-xs">
+                      Select products from the chosen seller&apos;s catalog list. Unmatched entries are excluded.
+                    </p>
+                  )}
+
+                  <button
+                    type="submit"
+                    disabled={computedSummary.validItems.length === 0 || submitting}
+                    className="w-full sm:w-auto py-2.5 px-6 text-sm font-medium text-white bg-teal-700 rounded-lg hover:bg-teal-800 disabled:bg-slate-300 disabled:cursor-not-allowed inline-flex items-center justify-center gap-2 transition-colors whitespace-nowrap shadow-sm"
+                  >
+                    <Send className="w-4 h-4" />
+                    {submitting ? 'Submitting…' : 'Submit Online Order'}
+                  </button>
                 </div>
               </div>
             </form>
