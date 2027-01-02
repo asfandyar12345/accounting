@@ -1,5 +1,5 @@
 import { ArrowUpDown, Download, Plus, Search, X } from 'lucide-react';
-import { useMemo, useState } from 'react';
+import { useMemo, useRef, useState } from 'react';
 import { useLedger } from '../context/LedgerContext';
 import { formatCurrency, uid } from '../lib/accountingEngine';
 import { exportInventoryToExcel } from '../lib/exportUtils';
@@ -24,6 +24,7 @@ export function InventoryView() {
   const [stockQty, setStockQty] = useState('0');
   const [reorderLevel, setReorderLevel] = useState('10');
   const [trackInventory, setTrackInventory] = useState(true);
+  const nameInputRef = useRef<HTMLInputElement>(null);
 
   // Category form
   const [catName, setCatName] = useState('');
@@ -85,10 +86,24 @@ export function InventoryView() {
   const discountCausesLoss =
     parsedCost > 0 && parsedSale > 0 && !saleBelowCost && netSaleAfterDisc < parsedCost;
 
-  const handleSaveProduct = (e: React.FormEvent) => {
-    e.preventDefault();
+  const resetProductForm = () => {
+    setEditingProduct(null);
+    setName('');
+    setCategoryId('cat-general');
+    setCostPrice('0');
+    setSalePrice('0');
+    setDiscountPercent('0');
+    setStockQty('0');
+    setReorderLevel('10');
+    setTrackInventory(true);
+  };
+
+  const persistProduct = (keepOpen: boolean) => {
     const trimmedName = name.trim();
-    if (!trimmedName) return;
+    if (!trimmedName) {
+      nameInputRef.current?.focus();
+      return;
+    }
     if (saleBelowCost) {
       pushToast('warning', `Warning: Sale price for ${trimmedName} is lower than purchase price.`);
     } else if (discountCausesLoss) {
@@ -105,11 +120,21 @@ export function InventoryView() {
       costPrice: parsedCost,
       salePrice: parsedSale,
       discountPercent: parsedDisc,
-      stockQty: Number(stockQty) || 0,
+      stockQty: editingProduct ? editingProduct.stockQty : 0,
       reorderLevel: Math.max(0, Number(reorderLevel) || 0),
       trackInventory,
     });
-    setShowProductModal(false);
+    if (keepOpen) {
+      resetProductForm();
+      requestAnimationFrame(() => nameInputRef.current?.focus());
+    } else {
+      setShowProductModal(false);
+    }
+  };
+
+  const handleSaveProduct = (e: React.FormEvent) => {
+    e.preventDefault();
+    persistProduct(false);
   };
 
   const handleSaveCategory = (e: React.FormEvent) => {
@@ -480,7 +505,13 @@ export function InventoryView() {
             </div>
             <div>
               <label className="block text-xs font-medium text-slate-600 mb-1">Product Name</label>
-              <input required value={name} onChange={(e) => setName(e.target.value)} className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg" />
+              <input
+                ref={nameInputRef}
+                required
+                value={name}
+                onChange={(e) => setName(e.target.value)}
+                className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg"
+              />
             </div>
             <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
               <div>
@@ -492,7 +523,7 @@ export function InventoryView() {
                 <input type="number" step="0.01" min="0" value={salePrice} onChange={(e) => setSalePrice(e.target.value)} className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg font-mono tabular-nums" />
               </div>
               <div>
-                <label className="block text-xs font-medium text-slate-600 mb-1">Discount (%)</label>
+                <label className="block text-xs font-medium text-slate-600 mb-1">Sales Disc%</label>
                 <input type="number" step="0.01" min="0" max="100" value={discountPercent} onChange={(e) => setDiscountPercent(e.target.value)} className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg font-mono tabular-nums" />
               </div>
             </div>
@@ -506,7 +537,18 @@ export function InventoryView() {
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
               <div>
                 <label className="block text-xs font-medium text-slate-600 mb-1">Stock Qty</label>
-                <input type="number" step="1" value={stockQty} onChange={(e) => setStockQty(e.target.value)} className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg font-mono tabular-nums" />
+                <input
+                  type="number"
+                  step="1"
+                  value={stockQty}
+                  readOnly
+                  disabled
+                  aria-readonly="true"
+                  className="w-full px-3 py-2 text-sm border border-slate-200 rounded-lg font-mono tabular-nums bg-slate-100 text-slate-500 cursor-not-allowed"
+                />
+                <p className="mt-1 text-[11px] text-slate-500">
+                  Updated via bills, invoices, and stock adjustments.
+                </p>
               </div>
               <div>
                 <label className="block text-xs font-medium text-slate-600 mb-1">Reorder Alert Level</label>
@@ -517,10 +559,19 @@ export function InventoryView() {
               <input type="checkbox" checked={trackInventory} onChange={(e) => setTrackInventory(e.target.checked)} className="rounded border-slate-300 text-teal-700" />
               Track stock quantities and post COGS automatically
             </label>
-            <div className="flex justify-end gap-2 pt-2">
+            <div className="flex flex-wrap justify-end gap-2 pt-2">
               <button type="button" onClick={() => setShowProductModal(false)} className="px-4 py-2 text-sm text-slate-700 border border-slate-300 rounded-lg hover:bg-slate-50">
                 Cancel
               </button>
+              {!editingProduct && (
+                <button
+                  type="button"
+                  onClick={() => persistProduct(true)}
+                  className="px-4 py-2 text-sm font-medium text-teal-700 bg-teal-50 border border-teal-200 rounded-lg hover:bg-teal-100"
+                >
+                  Save and New
+                </button>
+              )}
               <button type="submit" className="px-4 py-2 text-sm font-medium text-white bg-teal-700 rounded-lg hover:bg-teal-800">
                 Save Product
               </button>

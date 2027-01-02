@@ -159,7 +159,7 @@
       "type": "object",
       "properties": {
         "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
-        "docType": { "type": "string", "enum": ["quotation", "invoice", "bill", "sales_return", "purchase_return"] },
+        "docType": { "type": "string", "enum": ["quotation", "invoice", "bill", "purchase_order", "sales_return", "purchase_return"] },
         "docNumber": { "type": "string", "minLength": 1, "maxLength": 48 },
         "provisionalNumber": { "type": "string", "maxLength": 48 },
         "isProvisional": { "type": "boolean" },
@@ -337,6 +337,16 @@
         "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["id", "orderNumber", "buyerUid", "buyerBusinessName", "wholesalerUid", "wholesalerName", "items", "totalAmount", "status", "createdAt", "updatedAt"]
+    },
+    "PhoneIndex": {
+      "title": "PhoneIndex",
+      "description": "Privacy-preserving global phone uniqueness reservation keyed by normalized phone digits.",
+      "type": "object",
+      "properties": {
+        "ownerUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerUid", "updatedAt"]
     }
   },
   "firestore": {
@@ -355,6 +365,7 @@
     "/tenants/{ownerUid}/journalEntries/{entryId}": { "schema": { "$ref": "JournalEntry" }, "description": "Tenant-private double-entry journal entries." },
     "/tenants/{ownerUid}/auditLogs/{logId}": { "schema": { "$ref": "AuditLog" }, "description": "Tenant-private immutable audit log entries." },
     "/businessProfiles/{uid}": { "schema": { "$ref": "BusinessProfile" }, "description": "Private onboarding profile and pharmacist agreement (owner-only)." },
+    "/phoneIndex/{phoneKey}": { "schema": { "$ref": "PhoneIndex" }, "description": "Privacy-preserving global phone uniqueness index (get-only for signed-in users, owner create/delete)." },
     "/wholesalers/{wholesalerId}": { "schema": { "$ref": "Wholesaler" }, "description": "Opted-in online/wholesaler business directory." },
     "/wholesalers/{wholesalerId}/catalog/{productId}": { "schema": { "$ref": "WholesalerCatalogItem" }, "description": "Publicly orderable inventory items published strictly by each seller (no costPrice)." },
     "/onlineOrders/{orderId}": { "schema": { "$ref": "OnlineOrder" }, "description": "Online medical orders visible strictly to buyer and chosen seller." }

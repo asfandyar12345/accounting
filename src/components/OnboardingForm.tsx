@@ -1,15 +1,16 @@
 import { BookOpenCheck, LogOut, ShieldCheck } from 'lucide-react';
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { useLedger } from '../context/LedgerContext';
 
 export function OnboardingForm() {
   const { mode, user, data, saveBusinessProfile, signOutWorkspace } = useLedger();
+  const isCloudEmailLocked = mode === 'cloud' && Boolean(user?.email);
 
   const [businessName, setBusinessName] = useState(
     data.businessProfile?.businessName || data.settings.businessName || ''
   );
   const [email, setEmail] = useState(
-    data.businessProfile?.email || user?.email || data.settings.email || ''
+    (isCloudEmailLocked ? user?.email : data.businessProfile?.email || user?.email || data.settings.email) || ''
   );
   const [phone, setPhone] = useState(
     data.businessProfile?.phone || data.settings.phone || ''
@@ -23,6 +24,12 @@ export function OnboardingForm() {
   const [isLicensedPharmacist, setIsLicensedPharmacist] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (isCloudEmailLocked && user?.email) {
+      setEmail(user.email);
+    }
+  }, [isCloudEmailLocked, user?.email]);
 
   const canSubmit =
     businessName.trim().length > 0 &&
@@ -52,16 +59,16 @@ export function OnboardingForm() {
 
     setSubmitting(true);
     try {
-      const ok = await saveBusinessProfile({
+      const result = await saveBusinessProfile({
         businessName,
-        email,
+        email: isCloudEmailLocked && user?.email ? user.email : email,
         phone,
         address,
         isOnlineWholesaler,
         isLicensedPharmacist,
       });
-      if (!ok) {
-        setError('Please review the required fields and try again.');
+      if (!result.ok) {
+        setError(result.error || 'Please review the required fields and try again.');
       }
     } finally {
       setSubmitting(false);
@@ -124,11 +131,22 @@ export function OnboardingForm() {
               <input
                 type="email"
                 required
+                readOnly={isCloudEmailLocked}
+                disabled={isCloudEmailLocked}
                 value={email}
-                onChange={(e) => setEmail(e.target.value)}
+                onChange={(e) => {
+                  if (!isCloudEmailLocked) setEmail(e.target.value);
+                }}
                 placeholder="pharmacy@example.com"
-                className="w-full px-3.5 py-2.5 text-sm border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-teal-600 focus:border-teal-600"
+                className={`w-full px-3.5 py-2.5 text-sm border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-teal-600 focus:border-teal-600 ${
+                  isCloudEmailLocked ? 'bg-slate-100 text-slate-600 cursor-not-allowed' : ''
+                }`}
               />
+              {isCloudEmailLocked && (
+                <p className="mt-1 text-[11px] text-slate-500">
+                  Automatically set from your login email.
+                </p>
+              )}
             </div>
 
             <div>
@@ -139,7 +157,10 @@ export function OnboardingForm() {
                 type="tel"
                 required={isOnlineWholesaler}
                 value={phone}
-                onChange={(e) => setPhone(e.target.value)}
+                onChange={(e) => {
+                  setPhone(e.target.value);
+                  if (error) setError(null);
+                }}
                 placeholder="+92 300 0000000"
                 className="w-full px-3.5 py-2.5 text-sm border border-slate-300 rounded-lg font-mono focus:outline-none focus:ring-2 focus:ring-teal-600 focus:border-teal-600"
               />

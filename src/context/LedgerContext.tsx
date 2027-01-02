@@ -19,6 +19,7 @@ import {
   signOutAccount,
 } from '../lib/firebase';
 import {
+  claimPhoneIndex,
   createOnlineOrderRemote,
   ensureTenantDocument,
   ensureWholesalerDocument,
@@ -42,6 +43,11 @@ import {
   updateWholesalerApprovalRemote,
 } from '../lib/firestoreSync';
 import {
+  DUPLICATE_ACCOUNT_PHONE_ERROR,
+  DUPLICATE_CONTACT_PHONE_ERROR,
+  normalizePhoneNumber,
+} from '../lib/phoneUtils';
+import {
   getDeviceId,
   loadConflicts,
   loadLocalSnapshot,
@@ -64,6 +70,7 @@ import {
   type BusinessProfile,
   type Contact,
   type JournalEntry,
+  type LineItem,
   type NotificationKind,
   type OnlineOrder,
   type OnlineOrderItem,
@@ -73,6 +80,7 @@ import {
   type OutboxMutation,
   type Payment,
   type PaymentMethod,
+  type PaymentTerms,
   type Product,
   type ProductCategory,
   type RolePermissions,
@@ -122,6 +130,9 @@ interface LedgerContextValue {
   clearNotifications: () => void;
   onlineOrderTabRequest: { tab: 'new' | 'sent' | 'incoming'; seq: number } | null;
   requestOnlineOrderTab: (tab: 'new' | 'sent' | 'incoming') => void;
+  pendingOrderInvoice: { order: OnlineOrder; contactId: string; seq: number } | null;
+  requestInvoiceFromOrder: (order: OnlineOrder) => Contact | null;
+  clearPendingOrderInvoice: () => void;
   setSimulatedOffline: (offline: boolean) => void;
   enterSandboxMode: (loadSample?: boolean) => void;
   signInGoogle: () => Promise<void>;
@@ -142,7 +153,7 @@ interface LedgerContextValue {
     address: string;
     isOnlineWholesaler: boolean;
     isLicensedPharmacist: boolean;
-  }) => Promise<boolean>;
+  }) => Promise<{ ok: boolean; error?: string }>;
   isPlatformAdmin: boolean;
   myWholesalerStatus: Wholesaler | null;
   approvalRequests: Wholesaler[];
@@ -167,12 +178,32 @@ interface LedgerContextValue {
   saveCategory: (cat: Omit<ProductCategory, 'updatedAt' | 'updatedBy'>) => void;
   saveProduct: (product: Omit<Product, 'id' | 'sku' | 'unit' | 'version' | 'updatedAt' | 'updatedBy' | 'deviceId'> & { id?: string; sku?: string; unit?: string }) => void;
   adjustStock: (productId: string, quantityDelta: number, reason: string, reference?: string) => void;
-  saveContact: (contact: Omit<Contact, 'id' | 'version' | 'updatedAt' | 'updatedBy' | 'deviceId'> & { id?: string }) => void;
+  saveContact: (contact: Omit<Contact, 'id' | 'version' | 'updatedAt' | 'updatedBy' | 'deviceId'> & { id?: string }) => { ok: boolean; error?: string };
+  deleteContact: (contactId: string) => void;
+  ensureCustomerFromOrder: (order: OnlineOrder) => Contact | null;
   createTradeDocument: (
     input: Omit<TradeDocument, 'id' | 'docNumber' | 'isProvisional' | 'version' | 'createdAt' | 'updatedAt' | 'createdBy' | 'deviceId'>,
-    initialPayment?: { amount: number; method: PaymentMethod; accountId: string; reference?: string }
+    initialPayment?: { amount: number; method: PaymentMethod; accountId: string; reference?: string },
+    options?: { docNumber?: string }
+  ) => TradeDocument | null;
+  updateTradeDocument: (
+    docId: string,
+    input: {
+      contactId: string;
+      contactName: string;
+      contactPhone?: string;
+      issueDate: string;
+      subtotal: number;
+      discountTotal: number;
+      totalAmount: number;
+      totalProfit: number;
+      paymentTerms?: PaymentTerms;
+      notes?: string;
+      lineItems: LineItem[];
+    }
   ) => TradeDocument | null;
   convertQuotationToInvoice: (quoteId: string) => TradeDocument | null;
+  convertPurchaseOrderToBill: (poId: string) => TradeDocument | null;
   voidTradeDocument: (docId: string) => void;
   recordPayment: (input: {
     docId: string;
@@ -298,6 +329,12 @@ export function LedgerProvider({ children }: { children: React.ReactNode }) {
     tab: 'new' | 'sent' | 'incoming';
     seq: number;
   } | null>(null);
+  const [pendingOrderInvoice, setPendingOrderInvoice] = useState<{
+    order: OnlineOrder;
+    contactId: string;
+    seq: number;
+  } | null>(null);
+  const syncedOrderCustomerIdsRef = useRef<Set<string>>(new Set());
   const [myWholesalerStatus, setMyWholesalerStatus] = useState<Wholesaler | null>(null);
   const [approvalRequests, setApprovalRequests] = useState<Wholesaler[]>([]);
   const [adminUsers, setAdminUsers] = useState<AdminUserRecord[]>([]);
@@ -555,6 +592,10 @@ export function LedgerProvider({ children }: { children: React.ReactNode }) {
                 fbUser.displayName ||
                 'My Business'
             ).catch(() => {});
+
+            if (resolvedProfile?.phone) {
+              await claimPhoneIndex(fbUser.uid, resolvedProfile.phone).catch(() => {});
+            }
 
             if (profile?.isOnlineWholesaler) {
               await ensureWholesalerDocument(profile).catch(() => {});
@@ -953,33 +994,58 @@ export function LedgerProvider({ children }: { children: React.ReactNode }) {
       address: string;
       isOnlineWholesaler: boolean;
       isLicensedPharmacist: boolean;
-    }): Promise<boolean> => {
-      if (!input.businessName.trim() || !input.email.trim() || !input.address.trim()) {
-        pushToast('error', 'Business name, email, and address are required.');
-        return false;
+    }): Promise<{ ok: boolean; error?: string }> => {
+      const resolvedEmail =
+        mode === 'cloud' && user?.email ? user.email.trim() : input.email.trim();
+      const resolvedPhone = (input.phone || '').trim();
+
+      if (!input.businessName.trim() || !resolvedEmail || !input.address.trim()) {
+        const msg = 'Business name, email, and address are required.';
+        pushToast('error', msg);
+        return { ok: false, error: msg };
       }
       if (!input.isLicensedPharmacist) {
-        pushToast('error', 'Please confirm the licensed pharmacist category A/B agreement.');
-        return false;
+        const msg = 'Please confirm the licensed pharmacist category A/B agreement.';
+        pushToast('error', msg);
+        return { ok: false, error: msg };
       }
-      if (input.isOnlineWholesaler && !(input.phone || '').trim()) {
-        pushToast('error', 'Phone number is required for online/wholesaler listings.');
-        return false;
+      if (input.isOnlineWholesaler && !resolvedPhone) {
+        const msg = 'Phone number is required for online/wholesaler listings.';
+        pushToast('error', msg);
+        return { ok: false, error: msg };
       }
 
       const now = new Date().toISOString();
       const prevProfile = dataRef.current.businessProfile;
+      const prevPhone = prevProfile?.phone || dataRef.current.settings.phone || '';
       const profile: BusinessProfile = {
         uid: actorUid,
         businessName: input.businessName.trim(),
-        email: input.email.trim(),
-        phone: (input.phone || '').trim(),
+        email: resolvedEmail,
+        phone: resolvedPhone,
         address: input.address.trim(),
         isOnlineWholesaler: Boolean(input.isOnlineWholesaler),
         isLicensedPharmacist: true,
         agreedMedicalOnlyAt: prevProfile?.agreedMedicalOnlyAt || now,
         updatedAt: now,
       };
+
+      // Validate global phone uniqueness and persist remotely BEFORE updating local state
+      // so duplicate phone registrations stay blocked on the registration/settings form.
+      let remoteSaved = false;
+      if (mode === 'cloud' && isOnline && user) {
+        try {
+          await saveBusinessProfileRemote(profile, prevPhone);
+          remoteSaved = true;
+        } catch (err) {
+          const message = err instanceof Error ? err.message : '';
+          if (message === DUPLICATE_ACCOUNT_PHONE_ERROR) {
+            pushToast('error', DUPLICATE_ACCOUNT_PHONE_ERROR);
+            return { ok: false, error: DUPLICATE_ACCOUNT_PHONE_ERROR };
+          }
+          pushToast('warning', message || 'Saved locally; cloud profile sync pending.');
+        }
+      }
 
       const alreadyApproved = Boolean(
         isPlatformAdmin || myWholesalerStatus?.approvalStatus === 'approved' || myWholesalerStatus?.active
@@ -1029,9 +1095,8 @@ export function LedgerProvider({ children }: { children: React.ReactNode }) {
         });
       }
 
-      if (mode === 'cloud' && isOnline && user) {
+      if (remoteSaved && mode === 'cloud' && isOnline && user) {
         try {
-          await saveBusinessProfileRemote(profile);
           if (profile.isOnlineWholesaler) {
             const products = dataRef.current.products;
             await Promise.all(
@@ -1048,8 +1113,8 @@ export function LedgerProvider({ children }: { children: React.ReactNode }) {
             setData((prev) => ({ ...prev, wholesalers: refreshedDirectory }));
           }
           if (refreshedAll) setApprovalRequests(refreshedAll);
-        } catch (err) {
-          pushToast('warning', err instanceof Error ? err.message : 'Saved locally; cloud profile sync pending.');
+        } catch {
+          // Non-fatal follow-up refresh error
         }
       }
 
@@ -1058,7 +1123,7 @@ export function LedgerProvider({ children }: { children: React.ReactNode }) {
       } else {
         pushToast('success', 'Business registration saved.');
       }
-      return true;
+      return { ok: true };
     },
     [actorUid, mode, isOnline, user, isPlatformAdmin, myWholesalerStatus, pushToast]
   );
@@ -1353,6 +1418,7 @@ export function LedgerProvider({ children }: { children: React.ReactNode }) {
         if (seenLocalOrderIdsRef.current.has(order.id)) return;
         const currency = dataRef.current.settings.currency || 'PKR';
         if (orderRole === 'seller') {
+          ensureCustomerFromOrder(order);
           addNotification({
             kind: 'new_order',
             title: 'New order received',
@@ -1417,7 +1483,9 @@ export function LedgerProvider({ children }: { children: React.ReactNode }) {
           title: `New ${capLabel} created`,
           message: `${docRecord.docNumber} for ${docRecord.contactName} (${formatCurrency(docRecord.totalAmount, currency)})`,
           targetSection:
-            docRecord.docType === 'bill' || docRecord.docType === 'purchase_return'
+            docRecord.docType === 'bill' ||
+            docRecord.docType === 'purchase_order' ||
+            docRecord.docType === 'purchase_return'
               ? 'purchases'
               : 'sales',
           toastTone: 'info',
@@ -1548,31 +1616,209 @@ export function LedgerProvider({ children }: { children: React.ReactNode }) {
   );
 
   const saveContact = useCallback(
-    (input: Omit<Contact, 'id' | 'version' | 'updatedAt' | 'updatedBy' | 'deviceId'> & { id?: string }) => {
+    (
+      input: Omit<Contact, 'id' | 'version' | 'updatedAt' | 'updatedBy' | 'deviceId'> & { id?: string }
+    ): { ok: boolean; error?: string } => {
       const id = input.id || uid('cnt');
+      const normalizedPhone = normalizePhoneNumber(input.phone);
+
+      if (normalizedPhone) {
+        const duplicate = dataRef.current.contacts.find(
+          (c) => c.id !== id && normalizePhoneNumber(c.phone) === normalizedPhone
+        );
+        if (duplicate) {
+          pushToast('error', DUPLICATE_CONTACT_PHONE_ERROR);
+          return { ok: false, error: DUPLICATE_CONTACT_PHONE_ERROR };
+        }
+      }
+
       const existing = dataRef.current.contacts.find((c) => c.id === id);
       const record: Contact = {
         ...input,
         id,
+        phone: (input.phone || '').trim(),
         version: existing ? existing.version + 1 : 1,
         deviceId: getDeviceId(),
         updatedAt: new Date().toISOString(),
         updatedBy: actorUid,
+      };
+      dataRef.current = {
+        ...dataRef.current,
+        contacts: existing
+          ? dataRef.current.contacts.map((c) => (c.id === id ? record : c))
+          : [record, ...dataRef.current.contacts],
       };
       setData((prev) => ({
         ...prev,
         contacts: existing ? prev.contacts.map((c) => (c.id === id ? record : c)) : [record, ...prev.contacts],
       }));
       enqueueMutation('contacts', record.id, existing ? 'update' : 'create', record as unknown as Record<string, unknown>, existing?.version);
-      pushToast('success', `Saved ${record.type} ${record.name}.`);
+      pushToast('success', `Saved ${record.type === 'supplier' ? 'vendor' : record.type} ${record.name}.`);
+      return { ok: true };
     },
     [actorUid, enqueueMutation, pushToast]
+  );
+
+  const deleteContact = useCallback(
+    (contactId: string) => {
+      const target = dataRef.current.contacts.find((c) => c.id === contactId);
+      if (!target) return;
+      dataRef.current = {
+        ...dataRef.current,
+        contacts: dataRef.current.contacts.filter((c) => c.id !== contactId),
+      };
+      setData((prev) => ({
+        ...prev,
+        contacts: prev.contacts.filter((c) => c.id !== contactId),
+      }));
+      enqueueMutation('contacts', contactId, 'delete', {});
+      const label = target.type === 'supplier' ? 'vendor' : target.type === 'both' ? 'contact' : 'customer';
+      appendAuditLog('DELETE_CONTACT', 'contact', contactId, `Deleted ${label} ${target.name}`);
+      pushToast('info', `Deleted ${label} ${target.name}.`);
+    },
+    [enqueueMutation, appendAuditLog, pushToast]
+  );
+
+  const ensureCustomerFromOrder = useCallback(
+    (order: OnlineOrder): Contact | null => {
+      const buyerName = (order.buyerBusinessName || '').trim();
+      if (!buyerName) return null;
+
+      const buyerPhone = (order.buyerPhone || '').trim();
+      const buyerAddress = (order.buyerAddress || '').trim();
+      const buyerPhoneNorm = normalizePhoneNumber(buyerPhone);
+      const safeUid = (order.buyerUid || '').replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 40);
+      const deterministicId = safeUid ? `cnt-ord-${safeUid}` : '';
+
+      const contacts = dataRef.current.contacts;
+      const existing = contacts.find((c) => {
+        if (deterministicId && c.id === deterministicId) return true;
+        if (c.name.trim().toLowerCase() === buyerName.toLowerCase()) return true;
+        if (buyerPhoneNorm.length >= 7) {
+          const cNorm = normalizePhoneNumber(c.phone);
+          if (cNorm && cNorm === buyerPhoneNorm) return true;
+        }
+        return false;
+      });
+
+      const now = new Date().toISOString();
+      if (existing) {
+        const nextType: Contact['type'] = existing.type === 'supplier' ? 'both' : existing.type;
+        const phoneTakenByOther =
+          Boolean(buyerPhoneNorm) &&
+          contacts.some((c) => c.id !== existing.id && normalizePhoneNumber(c.phone) === buyerPhoneNorm);
+        const nextPhone = existing.phone?.trim()
+          ? existing.phone
+          : phoneTakenByOther
+          ? existing.phone || ''
+          : buyerPhone;
+        const nextAddress = existing.address?.trim() ? existing.address : buyerAddress;
+        const changed =
+          nextType !== existing.type ||
+          nextPhone !== (existing.phone || '') ||
+          nextAddress !== (existing.address || '');
+
+        if (!changed) return existing;
+
+        const updated: Contact = {
+          ...existing,
+          type: nextType,
+          phone: nextPhone,
+          address: nextAddress,
+          version: existing.version + 1,
+          deviceId: getDeviceId(),
+          updatedAt: now,
+          updatedBy: actorUid,
+        };
+        dataRef.current = {
+          ...dataRef.current,
+          contacts: dataRef.current.contacts.map((c) => (c.id === updated.id ? updated : c)),
+        };
+        setData((prev) => ({
+          ...prev,
+          contacts: prev.contacts.map((c) => (c.id === updated.id ? updated : c)),
+        }));
+        enqueueMutation(
+          'contacts',
+          updated.id,
+          'update',
+          updated as unknown as Record<string, unknown>,
+          existing.version
+        );
+        return updated;
+      }
+
+      const newContact: Contact = {
+        id: deterministicId || uid('cnt'),
+        type: 'customer',
+        name: buyerName,
+        phone: buyerPhone,
+        address: buyerAddress,
+        openingBalance: 0,
+        active: true,
+        version: 1,
+        deviceId: getDeviceId(),
+        updatedAt: now,
+        updatedBy: actorUid,
+      };
+      dataRef.current = {
+        ...dataRef.current,
+        contacts: [newContact, ...dataRef.current.contacts],
+      };
+      setData((prev) => ({
+        ...prev,
+        contacts: prev.contacts.some((c) => c.id === newContact.id)
+          ? prev.contacts
+          : [newContact, ...prev.contacts],
+      }));
+      enqueueMutation(
+        'contacts',
+        newContact.id,
+        'create',
+        newContact as unknown as Record<string, unknown>
+      );
+      return newContact;
+    },
+    [actorUid, enqueueMutation]
+  );
+
+  // Backfill any incoming orders into the global customer list after workspace loads
+  useEffect(() => {
+    if (!authReady || (mode === 'cloud' && !profileChecked)) return;
+    const incoming = (data.onlineOrders || []).filter((o) => o.wholesalerUid === actorUid);
+    if (incoming.length === 0) return;
+    incoming.forEach((order) => {
+      if (syncedOrderCustomerIdsRef.current.has(order.id)) return;
+      syncedOrderCustomerIdsRef.current.add(order.id);
+      ensureCustomerFromOrder(order);
+    });
+  }, [authReady, mode, profileChecked, data.onlineOrders, actorUid, ensureCustomerFromOrder]);
+
+  const clearPendingOrderInvoice = useCallback(() => {
+    setPendingOrderInvoice(null);
+  }, []);
+
+  const requestInvoiceFromOrder = useCallback(
+    (order: OnlineOrder): Contact | null => {
+      const customer = ensureCustomerFromOrder(order);
+      if (order.status === 'pending') {
+        void updateOnlineOrderStatus(order.id, 'confirmed');
+      }
+      setPendingOrderInvoice({
+        order,
+        contactId: customer?.id || 'cnt-default-customer',
+        seq: Date.now(),
+      });
+      return customer;
+    },
+    [ensureCustomerFromOrder, updateOnlineOrderStatus]
   );
 
   const createTradeDocument = useCallback(
     (
       input: Omit<TradeDocument, 'id' | 'docNumber' | 'isProvisional' | 'version' | 'createdAt' | 'updatedAt' | 'createdBy' | 'deviceId'>,
-      initialPayment?: { amount: number; method: PaymentMethod; accountId: string; reference?: string }
+      initialPayment?: { amount: number; method: PaymentMethod; accountId: string; reference?: string },
+      options?: { docNumber?: string }
     ): TradeDocument | null => {
       const prefix = getDocPrefix(
         input.docType,
@@ -1580,22 +1826,23 @@ export function LedgerProvider({ children }: { children: React.ReactNode }) {
         dataRef.current.settings.quotePrefix,
         dataRef.current.settings.billPrefix
       );
-      const isProvisional = !isOnline && mode === 'cloud';
-      const docNumber = allocateLocalDocNumber(input.docType, prefix);
+      const customDocNumber = options?.docNumber?.trim();
+      const isProvisional = customDocNumber ? false : !isOnline && mode === 'cloud';
+      const docNumber = customDocNumber || allocateLocalDocNumber(input.docType, prefix);
       const now = new Date().toISOString();
 
+      const isNonPosting = input.docType === 'quotation' || input.docType === 'purchase_order';
       const validInitAmt =
-        input.docType !== 'quotation' && initialPayment && initialPayment.amount > 0
+        !isNonPosting && initialPayment && initialPayment.amount > 0
           ? round2(Math.min(initialPayment.amount, input.totalAmount))
           : 0;
-      const resolvedStatus =
-        input.docType === 'quotation'
-          ? input.status
-          : validInitAmt >= input.totalAmount - 0.01 && input.totalAmount > 0
-          ? 'paid'
-          : validInitAmt > 0
-          ? 'partial'
-          : input.status;
+      const resolvedStatus = isNonPosting
+        ? input.status
+        : validInitAmt >= input.totalAmount - 0.01 && input.totalAmount > 0
+        ? 'paid'
+        : validInitAmt > 0
+        ? 'partial'
+        : input.status;
 
       const docRecord: TradeDocument = {
         ...input,
@@ -1613,11 +1860,10 @@ export function LedgerProvider({ children }: { children: React.ReactNode }) {
         createdBy: actorUid,
       };
 
-      const jeNum = docRecord.docType !== 'quotation' ? allocateLocalDocNumber('journal', 'JE') : '';
-      const je =
-        docRecord.docType !== 'quotation'
-          ? buildJournalForDocument(docRecord, dataRef.current.accounts, dataRef.current.products, jeNum, actorUid)
-          : null;
+      const jeNum = !isNonPosting ? allocateLocalDocNumber('journal', 'JE') : '';
+      const je = !isNonPosting
+        ? buildJournalForDocument(docRecord, dataRef.current.accounts, dataRef.current.products, jeNum, actorUid)
+        : null;
 
       let initPaymentRecord: Payment | null = null;
       let initPaymentJe: JournalEntry | null = null;
@@ -1644,7 +1890,7 @@ export function LedgerProvider({ children }: { children: React.ReactNode }) {
 
       // Calculate inventory movements
       const stockDeltaByProduct = new Map<string, number>();
-      if (docRecord.docType !== 'quotation') {
+      if (!isNonPosting) {
         const sign = docRecord.docType === 'invoice' || docRecord.docType === 'purchase_return' ? -1 : 1;
         for (const li of docRecord.lineItems) {
           if (!li.productId) continue;
@@ -1711,7 +1957,9 @@ export function LedgerProvider({ children }: { children: React.ReactNode }) {
         title: `New ${capLabel} created`,
         message: `${docRecord.docNumber} for ${docRecord.contactName} (${formatCurrency(docRecord.totalAmount, currency)})`,
         targetSection:
-          docRecord.docType === 'bill' || docRecord.docType === 'purchase_return'
+          docRecord.docType === 'bill' ||
+          docRecord.docType === 'purchase_order' ||
+          docRecord.docType === 'purchase_return'
             ? 'purchases'
             : 'sales',
         skipToast: true,
@@ -1720,11 +1968,215 @@ export function LedgerProvider({ children }: { children: React.ReactNode }) {
         isProvisional ? 'warning' : 'success',
         isProvisional
           ? `Saved offline with provisional number ${docNumber}. Will reconcile on sync.`
+          : isNonPosting
+          ? `Created ${capLabel} ${docNumber}.`
           : `Created ${docNumber} and posted balanced ledger entry.`
       );
       return docRecord;
     },
     [isOnline, mode, user, actorUid, allocateLocalDocNumber, enqueueMutation, appendAuditLog, pushToast, addNotification]
+  );
+
+  const updateTradeDocument = useCallback(
+    (
+      docId: string,
+      input: {
+        contactId: string;
+        contactName: string;
+        contactPhone?: string;
+        issueDate: string;
+        subtotal: number;
+        discountTotal: number;
+        totalAmount: number;
+        totalProfit: number;
+        paymentTerms?: PaymentTerms;
+        notes?: string;
+        lineItems: LineItem[];
+      }
+    ): TradeDocument | null => {
+      const target = dataRef.current.documents.find((d) => d.id === docId);
+      if (!target) return null;
+
+      const now = new Date().toISOString();
+      const deviceId = getDeviceId();
+      const isNonPosting = target.docType === 'quotation' || target.docType === 'purchase_order';
+      const shouldReconcilePosting = !isNonPosting && target.status !== 'void';
+
+      const nextStatus: TradeDocument['status'] =
+        isNonPosting || target.status === 'void'
+          ? target.status
+          : target.amountPaid >= input.totalAmount - 0.01 && input.totalAmount > 0
+          ? 'paid'
+          : target.amountPaid > 0
+          ? 'partial'
+          : 'sent';
+
+      const nextVersion = target.version + 1;
+      const updatedDoc: TradeDocument = {
+        ...target,
+        contactId: input.contactId,
+        contactName: input.contactName,
+        contactPhone: input.contactPhone ?? target.contactPhone ?? '',
+        issueDate: input.issueDate,
+        dueDate: input.issueDate,
+        taxInclusive: false,
+        subtotal: input.subtotal,
+        taxTotal: 0,
+        discountTotal: input.discountTotal,
+        totalAmount: input.totalAmount,
+        totalProfit: input.totalProfit,
+        paymentTerms: isNonPosting ? undefined : input.paymentTerms ?? target.paymentTerms,
+        notes: input.notes ?? target.notes ?? '',
+        lineItems: input.lineItems,
+        status: nextStatus,
+        version: nextVersion,
+        deviceId,
+        updatedAt: now,
+      };
+
+      const newAdjustments: StockAdjustment[] = [];
+      let updatedProducts = dataRef.current.products;
+      const voidedJeIds: string[] = [];
+      let replacementJe: JournalEntry | null = null;
+
+      if (shouldReconcilePosting) {
+        const sign = target.docType === 'invoice' || target.docType === 'purchase_return' ? -1 : 1;
+        const oldDeltaByProduct = new Map<string, number>();
+        for (const li of target.lineItems) {
+          if (!li.productId) continue;
+          oldDeltaByProduct.set(li.productId, (oldDeltaByProduct.get(li.productId) || 0) + sign * li.quantity);
+        }
+        const newDeltaByProduct = new Map<string, number>();
+        for (const li of updatedDoc.lineItems) {
+          if (!li.productId) continue;
+          newDeltaByProduct.set(li.productId, (newDeltaByProduct.get(li.productId) || 0) + sign * li.quantity);
+        }
+        const affectedProductIds = new Set<string>([
+          ...Array.from(oldDeltaByProduct.keys()),
+          ...Array.from(newDeltaByProduct.keys()),
+        ]);
+
+        updatedProducts = dataRef.current.products.map((prod) => {
+          if (!prod.trackInventory || !affectedProductIds.has(prod.id)) return prod;
+          const netDelta = round2((newDeltaByProduct.get(prod.id) || 0) - (oldDeltaByProduct.get(prod.id) || 0));
+          if (netDelta === 0) return prod;
+          const newQty = round2(prod.stockQty + netDelta);
+          const adj: StockAdjustment = {
+            id: uid('adj'),
+            productId: prod.id,
+            productSku: prod.sku,
+            productName: prod.name,
+            quantityDelta: netDelta,
+            previousQty: prod.stockQty,
+            newQty,
+            reason: `Edited ${updatedDoc.docType.replace('_', ' ')} ${updatedDoc.docNumber}`,
+            reference: updatedDoc.docNumber,
+            createdAt: now,
+            createdBy: actorUid,
+          };
+          newAdjustments.push(adj);
+          return {
+            ...prod,
+            stockQty: newQty,
+            version: prod.version + 1,
+            deviceId,
+            updatedAt: now,
+            updatedBy: actorUid,
+          };
+        });
+
+        dataRef.current.journalEntries.forEach((je) => {
+          if (je.referenceId === target.id && je.referenceType === target.docType && je.status === 'posted') {
+            voidedJeIds.push(je.id);
+          }
+        });
+
+        const jeNum = allocateLocalDocNumber('journal', 'JE');
+        replacementJe = buildJournalForDocument(
+          updatedDoc,
+          dataRef.current.accounts,
+          updatedProducts,
+          jeNum,
+          actorUid
+        );
+      }
+
+      setData((prev) => ({
+        ...prev,
+        documents: prev.documents.map((d) => (d.id === docId ? updatedDoc : d)),
+        products: shouldReconcilePosting ? updatedProducts : prev.products,
+        stockAdjustments:
+          newAdjustments.length > 0 ? [...newAdjustments, ...prev.stockAdjustments] : prev.stockAdjustments,
+        journalEntries: shouldReconcilePosting
+          ? [
+              ...(replacementJe ? [replacementJe] : []),
+              ...prev.journalEntries.map((je) =>
+                voidedJeIds.includes(je.id) ? { ...je, status: 'void' as const } : je
+              ),
+            ]
+          : prev.journalEntries,
+      }));
+
+      const docUpdatePayload: Record<string, unknown> = {
+        status: updatedDoc.status,
+        contactId: updatedDoc.contactId,
+        contactName: updatedDoc.contactName,
+        contactPhone: updatedDoc.contactPhone || '',
+        issueDate: updatedDoc.issueDate,
+        dueDate: updatedDoc.dueDate,
+        subtotal: updatedDoc.subtotal,
+        taxTotal: 0,
+        discountTotal: updatedDoc.discountTotal,
+        totalAmount: updatedDoc.totalAmount,
+        amountPaid: updatedDoc.amountPaid,
+        totalProfit: updatedDoc.totalProfit,
+        notes: updatedDoc.notes || '',
+        lineItems: updatedDoc.lineItems,
+        version: updatedDoc.version,
+        deviceId: updatedDoc.deviceId,
+        updatedAt: updatedDoc.updatedAt,
+      };
+      if (updatedDoc.paymentTerms !== undefined) {
+        docUpdatePayload.paymentTerms = updatedDoc.paymentTerms;
+      }
+
+      enqueueMutation('documents', updatedDoc.id, 'update', docUpdatePayload, target.version);
+
+      if (shouldReconcilePosting) {
+        voidedJeIds.forEach((jeId) => {
+          enqueueMutation('journalEntries', jeId, 'update', { status: 'void' });
+        });
+        if (replacementJe) {
+          enqueueMutation('journalEntries', replacementJe.id, 'create', replacementJe as unknown as Record<string, unknown>);
+        }
+        newAdjustments.forEach((adj) => {
+          const p = updatedProducts.find((item) => item.id === adj.productId);
+          if (p) {
+            enqueueMutation(
+              'products',
+              p.id,
+              'update',
+              { stockQty: p.stockQty, version: p.version, deviceId: p.deviceId, updatedAt: now, updatedBy: actorUid },
+              p.version - 1
+            );
+            if (mode === 'cloud' && isOnline && user && dataRef.current.businessProfile?.isOnlineWholesaler) {
+              syncWholesalerCatalogItem(user.uid, p, true).catch(() => {});
+            }
+          }
+          enqueueMutation('stockAdjustments', adj.id, 'create', adj as unknown as Record<string, unknown>);
+        });
+      }
+
+      appendAuditLog(
+        'UPDATE_DOCUMENT',
+        updatedDoc.docType,
+        updatedDoc.id,
+        `Updated ${updatedDoc.docNumber} for ${updatedDoc.contactName} (${updatedDoc.totalAmount.toFixed(2)})`
+      );
+      pushToast('success', `Updated ${updatedDoc.docNumber}.`);
+      return updatedDoc;
+    },
+    [isOnline, mode, user, actorUid, allocateLocalDocNumber, enqueueMutation, appendAuditLog, pushToast]
   );
 
   const convertQuotationToInvoice = useCallback(
@@ -1761,6 +2213,65 @@ export function LedgerProvider({ children }: { children: React.ReactNode }) {
       return invoice;
     },
     [createTradeDocument]
+  );
+
+  const convertPurchaseOrderToBill = useCallback(
+    (poId: string): TradeDocument | null => {
+      const po = dataRef.current.documents.find((d) => d.id === poId && d.docType === 'purchase_order');
+      if (!po || po.status === 'converted' || po.status === 'void') return null;
+
+      const today = todayIso();
+      const bill = createTradeDocument({
+        docType: 'bill',
+        status: 'sent',
+        contactId: po.contactId,
+        contactName: po.contactName,
+        contactPhone: po.contactPhone,
+        issueDate: today,
+        dueDate: today,
+        taxInclusive: false,
+        subtotal: po.subtotal,
+        taxTotal: 0,
+        discountTotal: po.discountTotal,
+        totalAmount: po.totalAmount,
+        totalProfit: po.totalProfit,
+        amountPaid: 0,
+        paymentTerms: 'unpaid',
+        notes: `Converted from ${po.docNumber}. ${po.notes || ''}`.trim(),
+        lineItems: po.lineItems.map((li) => ({ ...li })),
+        linkedDocId: po.id,
+      });
+
+      if (bill) {
+        const now = new Date().toISOString();
+        const nextVersion = po.version + 1;
+        setData((prev) => ({
+          ...prev,
+          documents: prev.documents.map((d) =>
+            d.id === po.id
+              ? { ...d, status: 'converted', linkedDocId: bill.id, version: nextVersion, updatedAt: now }
+              : d
+          ),
+        }));
+        enqueueMutation(
+          'documents',
+          po.id,
+          'update',
+          { status: 'converted', linkedDocId: bill.id, version: nextVersion, updatedAt: now },
+          po.version
+        );
+        appendAuditLog(
+          'CONVERT_PO_TO_BILL',
+          'purchase_order',
+          po.id,
+          `Converted ${po.docNumber} to unpaid Purchase Bill ${bill.docNumber}`
+        );
+        pushToast('success', `Converted ${po.docNumber} to unpaid Purchase Bill ${bill.docNumber}.`);
+      }
+
+      return bill;
+    },
+    [createTradeDocument, enqueueMutation, appendAuditLog, pushToast]
   );
 
   const voidTradeDocument = useCallback(
@@ -1955,6 +2466,9 @@ export function LedgerProvider({ children }: { children: React.ReactNode }) {
     clearNotifications,
     onlineOrderTabRequest,
     requestOnlineOrderTab,
+    pendingOrderInvoice,
+    requestInvoiceFromOrder,
+    clearPendingOrderInvoice,
     setSimulatedOffline,
     enterSandboxMode,
     signInGoogle,
@@ -1985,8 +2499,12 @@ export function LedgerProvider({ children }: { children: React.ReactNode }) {
     saveProduct,
     adjustStock,
     saveContact,
+    deleteContact,
+    ensureCustomerFromOrder,
     createTradeDocument,
+    updateTradeDocument,
     convertQuotationToInvoice,
+    convertPurchaseOrderToBill,
     voidTradeDocument,
     recordPayment,
     saveAccount,

@@ -4,33 +4,75 @@ import * as XLSX from 'xlsx';
 import { docTypeLabel, formatCurrency } from './accountingEngine';
 import type {
   Account,
+  Contact,
   JournalEntry,
   OrgSettings,
   Product,
   TradeDocument,
 } from '../types/accounting';
 
+function resolvePartyForDoc(doc: TradeDocument, contacts?: Contact[]) {
+  const isSupplierSide =
+    doc.docType === 'bill' ||
+    doc.docType === 'purchase_order' ||
+    doc.docType === 'purchase_return';
+  const contact = contacts?.find((c) => c.id === doc.contactId);
+  return {
+    label: isSupplierSide ? 'VENDOR' : 'BILL TO',
+    name: contact?.name?.trim() || doc.contactName || (isSupplierSide ? 'New Company' : 'New Customer'),
+    address: contact?.address?.trim() || '',
+    phone: contact?.phone?.trim() || doc.contactPhone?.trim() || '',
+    email: contact?.email?.trim() || '',
+  };
+}
+
 function sanitizeFileName(name: string): string {
   return name.replace(/[^a-zA-Z0-9_\-.]/g, '_');
 }
 
-export function generateTradeDocPdf(doc: TradeDocument, settings: OrgSettings): jsPDF {
+export function generateTradeDocPdf(
+  doc: TradeDocument,
+  settings: OrgSettings,
+  contacts?: Contact[]
+): jsPDF {
   const pdf = new jsPDF({ orientation: 'portrait', unit: 'mm', format: 'a4' });
   const currency = settings.currency || 'PKR';
+  const party = resolvePartyForDoc(doc, contacts);
 
-  // Header band
+  // Header band showing dynamic Customer ("Bill To") or Vendor contact info
+  const partyMetaLines: string[] = [];
+  if (party.address) partyMetaLines.push(party.address);
+  const contactLine = [
+    party.phone ? `Tel: ${party.phone}` : '',
+    party.email || '',
+  ]
+    .filter(Boolean)
+    .join(' · ');
+  if (contactLine) partyMetaLines.push(contactLine);
+
+  const headerHeight = partyMetaLines.length > 1 ? 36 : 32;
   pdf.setFillColor(15, 23, 42);
-  pdf.rect(0, 0, 210, 32, 'F');
+  pdf.rect(0, 0, 210, headerHeight, 'F');
+
+  pdf.setTextColor(148, 163, 184);
+  pdf.setFont('helvetica', 'bold');
+  pdf.setFontSize(8);
+  pdf.text(party.label, 14, 10);
+
   pdf.setTextColor(255, 255, 255);
   pdf.setFont('helvetica', 'bold');
-  pdf.setFontSize(18);
-  pdf.text(settings.businessName || 'LedgerCore Business', 14, 15);
+  pdf.setFontSize(16);
+  pdf.text(party.name, 14, 17);
+
   pdf.setFont('helvetica', 'normal');
   pdf.setFontSize(9);
-  const subParts = [settings.address, settings.phone, settings.email].filter(Boolean);
-  if (subParts.length) pdf.text(subParts.join(' · '), 14, 22);
+  pdf.setTextColor(226, 232, 240);
+  partyMetaLines.forEach((line, i) => {
+    pdf.text(line, 14, 23 + i * 5);
+  });
 
   // Document meta right
+  pdf.setTextColor(255, 255, 255);
   pdf.setFont('helvetica', 'bold');
   pdf.setFontSize(14);
   pdf.text(docTypeLabel(doc.docType).toUpperCase(), 196, 15, { align: 'right' });
@@ -42,41 +84,36 @@ export function generateTradeDocPdf(doc: TradeDocument, settings: OrgSettings): 
     pdf.text('Provisional Offline Number', 196, 27, { align: 'right' });
   }
 
-  // Party & dates
-  pdf.setTextColor(15, 23, 42);
-  pdf.setFontSize(9);
-  pdf.setFont('helvetica', 'bold');
-  pdf.text(doc.docType === 'bill' || doc.docType === 'purchase_return' ? 'SUPPLIER' : 'BILL TO', 14, 44);
-  pdf.setFont('helvetica', 'normal');
-  pdf.setFontSize(11);
-  pdf.text(doc.contactName, 14, 50);
-  if (doc.contactPhone) {
-    pdf.setFontSize(9);
-    pdf.setTextColor(71, 85, 105);
-    pdf.text(`Tel: ${doc.contactPhone}`, 14, 55);
-  }
-
+  // Document dates & status strip
+  const metaY = headerHeight + 9;
   pdf.setTextColor(71, 85, 105);
+  pdf.setFont('helvetica', 'normal');
   pdf.setFontSize(9);
-  pdf.text(`Issue Date: ${doc.issueDate}`, 196, 44, { align: 'right' });
-  pdf.text(`Status: ${doc.status.toUpperCase()}`, 196, 50, { align: 'right' });
-  if (doc.paymentTerms) {
-    const termsLabel =
-      doc.paymentTerms === 'cash'
-        ? 'Cash'
-        : doc.paymentTerms === 'partial'
-        ? 'Partially Paid'
-        : 'Unpaid';
-    pdf.text(`Terms: ${termsLabel}`, 196, 56, { align: 'right' });
-  }
+  const termsLabel =
+    doc.paymentTerms === 'cash'
+      ? 'Cash'
+      : doc.paymentTerms === 'partial'
+      ? 'Partially Paid'
+      : doc.paymentTerms === 'unpaid'
+      ? 'Unpaid'
+      : '';
+  const metaParts = [
+    `Issue Date: ${doc.issueDate}`,
+    `Status: ${doc.status.toUpperCase()}`,
+    termsLabel ? `Terms: ${termsLabel}` : '',
+  ].filter(Boolean);
+  pdf.text(metaParts.join('  ·  '), 14, metaY);
 
-  const isSalesSide = doc.docType === 'invoice' || doc.docType === 'quotation';
+  const isSalesSide = doc.docType === 'invoice' || doc.docType === 'quotation' || doc.docType === 'sales_return';
+  const hideDiscCol = doc.docType === 'bill' || doc.docType === 'purchase_order';
 
   // Line items table (no Purchase Price and no Profit on exported PDFs)
   autoTable(pdf, {
-    startY: 68,
+    startY: metaY + 6,
     head: [
-      isSalesSide
+      hideDiscCol
+        ? ['Product', 'Qty', isSalesSide ? 'Sales Price' : 'Purchase Price', 'Line Total']
+        : isSalesSide
         ? ['Product', 'Qty', 'Sales Price', 'Disc %', 'Line Total']
         : ['Product', 'Qty', 'Purchase Price', 'Disc %', 'Line Total'],
     ],
@@ -88,6 +125,14 @@ export function generateTradeDocPdf(doc: TradeDocument, settings: OrgSettings): 
           : lineGross > 0
           ? Math.round(((li.discount || 0) / lineGross) * 10000) / 100
           : 0;
+      if (hideDiscCol) {
+        return [
+          li.description,
+          String(li.quantity),
+          formatCurrency(li.unitPrice, currency),
+          formatCurrency(li.lineTotal, currency),
+        ];
+      }
       return [
         li.description,
         String(li.quantity),
@@ -99,12 +144,18 @@ export function generateTradeDocPdf(doc: TradeDocument, settings: OrgSettings): 
     styles: { fontSize: 8.5, cellPadding: 3, textColor: [15, 23, 42] },
     headStyles: { fillColor: [15, 118, 110], textColor: [255, 255, 255], fontStyle: 'bold' },
     alternateRowStyles: { fillColor: [248, 250, 252] },
-    columnStyles: {
-      1: { halign: 'right' },
-      2: { halign: 'right' },
-      3: { halign: 'right' },
-      4: { halign: 'right', fontStyle: 'bold' },
-    },
+    columnStyles: hideDiscCol
+      ? {
+          1: { halign: 'right' },
+          2: { halign: 'right' },
+          3: { halign: 'right', fontStyle: 'bold' },
+        }
+      : {
+          1: { halign: 'right' },
+          2: { halign: 'right' },
+          3: { halign: 'right' },
+          4: { halign: 'right', fontStyle: 'bold' },
+        },
   });
 
   const finalY = ((pdf as unknown as { lastAutoTable?: { finalY?: number } }).lastAutoTable?.finalY || 120) + 8;
@@ -113,7 +164,7 @@ export function generateTradeDocPdf(doc: TradeDocument, settings: OrgSettings): 
   const summaryX = 128;
   pdf.setFontSize(9.5);
   pdf.setTextColor(71, 85, 105);
-  pdf.text('Gross Sales', summaryX, finalY);
+  pdf.text(isSalesSide ? 'Gross Sales' : 'Subtotal', summaryX, finalY);
   pdf.text(formatCurrency(doc.subtotal + doc.discountTotal, currency), 196, finalY, { align: 'right' });
 
   let cursorY = finalY + 6;
@@ -134,7 +185,7 @@ export function generateTradeDocPdf(doc: TradeDocument, settings: OrgSettings): 
 
   const nextY = totalY + 8;
 
-  if (doc.docType !== 'quotation') {
+  if (doc.docType !== 'quotation' && doc.docType !== 'purchase_order') {
     pdf.setFont('helvetica', 'normal');
     pdf.setFontSize(9.5);
     pdf.setTextColor(71, 85, 105);
@@ -165,8 +216,12 @@ export function generateTradeDocPdf(doc: TradeDocument, settings: OrgSettings): 
   return pdf;
 }
 
-export function downloadTradeDocPdf(doc: TradeDocument, settings: OrgSettings) {
-  const pdf = generateTradeDocPdf(doc, settings);
+export function downloadTradeDocPdf(
+  doc: TradeDocument,
+  settings: OrgSettings,
+  contacts?: Contact[]
+) {
+  const pdf = generateTradeDocPdf(doc, settings, contacts);
   pdf.save(`${sanitizeFileName(doc.docNumber)}.pdf`);
 }
 

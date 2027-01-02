@@ -82,4 +82,34 @@
     break-inside: avoid;
     break-after: auto;
   }
+
+  body.print-thermal-80 {
+    width: 80mm !important;
+    max-width: 80mm !important;
+    margin: 0 !important;
+    padding: 0 !important;
+    background: #ffffff !important;
+    color: #000000 !important;
+  }
+
+  body.print-thermal-80 .a4-print-surface {
+    display: none !important;
+  }
+
+  body.print-thermal-80 .thermal-80-receipt {
+    display: block !important;
+    width: 76mm !important;
+    max-width: 76mm !important;
+    margin: 0 auto !important;
+    padding: 2mm 1mm 6mm !important;
+    background: #ffffff !important;
+    color: #000000 !important;
+    font-family: var(--font-mono) !important;
+    font-size: 10px !important;
+    line-height: 1.35 !important;
+  }
+}
+
+.thermal-80-receipt {
+  display: none;
 }

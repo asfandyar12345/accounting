@@ -5,15 +5,20 @@ import {
   Loader2,
   MessageCircle,
   Printer,
+  Search,
+  X,
 } from 'lucide-react';
 import { useMemo, useState } from 'react';
 import { useLedger } from '../context/LedgerContext';
 import {
   computeBalanceSheet,
   computeCashFlowStatement,
+  computeDocProfit,
   computeProfitAndLoss,
   computeTrialBalance,
+  docTypeLabel,
   formatCurrency,
+  round2,
   todayIso,
 } from '../lib/accountingEngine';
 import {
@@ -22,15 +27,93 @@ import {
   generateReportPdf,
   sharePdfViaWhatsApp,
 } from '../lib/exportUtils';
+import type { OrgSettings, Product, TradeDocument } from '../types/accounting';
+
+type ReportTab =
+  | 'balance'
+  | 'pnl'
+  | 'cashflow'
+  | 'customers'
+  | 'vendors'
+  | 'products'
+  | 'audit';
+
+interface PartyReportRow {
+  id: string;
+  name: string;
+  phone: string;
+  email: string;
+  docCount: number;
+  totalAmount: number;
+  paidAmount: number;
+  balanceDue: number;
+  profit: number;
+}
+
+interface ProductActivityEntry {
+  docId: string;
+  docNumber: string;
+  docType: TradeDocument['docType'];
+  issueDate: string;
+  contactName: string;
+  quantity: number;
+  amount: number;
+  profit: number;
+}
+
+interface ProductReportRow {
+  product: Product;
+  qtyPurchased: number;
+  purchaseValue: number;
+  qtySold: number;
+  salesValue: number;
+  profitEarned: number;
+  activity: ProductActivityEntry[];
+}
+
+const LEGACY_PLACEHOLDER_NAMES = new Set(['northstar trade supply', 'my business']);
+
+function resolveBusinessName(
+  settingsBusinessName?: string,
+  profileBusinessName?: string
+): string {
+  const s = (settingsBusinessName || '').trim();
+  const p = (profileBusinessName || '').trim();
+  if (s && !LEGACY_PLACEHOLDER_NAMES.has(s.toLowerCase())) {
+    return s;
+  }
+  if (p && !LEGACY_PLACEHOLDER_NAMES.has(p.toLowerCase())) {
+    return p;
+  }
+  return p || s || 'My Business';
+}
+
+function inDateRange(issueDate: string, fromDate: string, toDate: string): boolean {
+  if (fromDate && issueDate < fromDate) return false;
+  if (toDate && issueDate > toDate) return false;
+  return true;
+}
 
 export function ReportsView() {
   const { data } = useLedger();
   const currency = data.settings.currency || 'PKR';
 
-  const [report, setReport] = useState<'pnl' | 'balance' | 'cashflow' | 'audit'>('balance');
+  const businessName = useMemo(
+    () => resolveBusinessName(data.settings.businessName, data.businessProfile?.businessName),
+    [data.settings.businessName, data.businessProfile?.businessName]
+  );
+
+  const effectiveSettings = useMemo<OrgSettings>(
+    () => ({ ...data.settings, businessName }),
+    [data.settings, businessName]
+  );
+
+  const [report, setReport] = useState<ReportTab>('balance');
   const [fromDate, setFromDate] = useState('');
   const [toDate, setToDate] = useState(todayIso());
   const [shareNote, setShareNote] = useState('');
+  const [productSearch, setProductSearch] = useState('');
+  const [selectedProductId, setSelectedProductId] = useState<string | null>(null);
 
   // High-thinking financial audit review state
   const [auditPrompt, setAuditPrompt] = useState(
@@ -60,6 +143,292 @@ export function ReportsView() {
     () => computeTrialBalance(data.accounts, data.journalEntries, toDate || undefined),
     [data.accounts, data.journalEntries, toDate]
   );
+
+  // Customer Report
+  const customerReport = useMemo<PartyReportRow[]>(() => {
+    const map = new Map<string, PartyReportRow>();
+    for (const c of data.contacts) {
+      if (c.type === 'customer' || c.type === 'both') {
+        map.set(c.id, {
+          id: c.id,
+          name: c.name,
+          phone: c.phone || '',
+          email: c.email || '',
+          docCount: 0,
+          totalAmount: 0,
+          paidAmount: 0,
+          balanceDue: 0,
+          profit: 0,
+        });
+      }
+    }
+
+    for (const doc of data.documents) {
+      if (doc.status === 'void') continue;
+      if (doc.docType !== 'invoice' && doc.docType !== 'sales_return') continue;
+      if (!inDateRange(doc.issueDate, fromDate, toDate)) continue;
+
+      const key = doc.contactId || `name:${doc.contactName}`;
+      let row = map.get(key);
+      if (!row) {
+        row = {
+          id: key,
+          name: doc.contactName || 'New Customer',
+          phone: doc.contactPhone || '',
+          email: '',
+          docCount: 0,
+          totalAmount: 0,
+          paidAmount: 0,
+          balanceDue: 0,
+          profit: 0,
+        };
+        map.set(key, row);
+      }
+
+      const docProfit = doc.totalProfit ?? computeDocProfit(doc, data.products);
+      if (doc.docType === 'invoice') {
+        row.docCount += 1;
+        row.totalAmount = round2(row.totalAmount + doc.totalAmount);
+        row.paidAmount = round2(row.paidAmount + doc.amountPaid);
+        row.balanceDue = round2(row.balanceDue + Math.max(0, doc.totalAmount - doc.amountPaid));
+        row.profit = round2(row.profit + docProfit);
+      } else {
+        row.totalAmount = round2(row.totalAmount - doc.totalAmount);
+        row.profit = round2(row.profit - docProfit);
+      }
+    }
+
+    return Array.from(map.values()).sort(
+      (a, b) => b.totalAmount - a.totalAmount || a.name.localeCompare(b.name)
+    );
+  }, [data.contacts, data.documents, data.products, fromDate, toDate]);
+
+  const customerTotals = useMemo(
+    () =>
+      customerReport.reduce(
+        (acc, r) => ({
+          docCount: acc.docCount + r.docCount,
+          totalAmount: round2(acc.totalAmount + r.totalAmount),
+          paidAmount: round2(acc.paidAmount + r.paidAmount),
+          balanceDue: round2(acc.balanceDue + r.balanceDue),
+          profit: round2(acc.profit + r.profit),
+        }),
+        { docCount: 0, totalAmount: 0, paidAmount: 0, balanceDue: 0, profit: 0 }
+      ),
+    [customerReport]
+  );
+
+  // Vendor Report
+  const vendorReport = useMemo<PartyReportRow[]>(() => {
+    const map = new Map<string, PartyReportRow>();
+    for (const c of data.contacts) {
+      if (c.type === 'supplier' || c.type === 'both') {
+        map.set(c.id, {
+          id: c.id,
+          name: c.name,
+          phone: c.phone || '',
+          email: c.email || '',
+          docCount: 0,
+          totalAmount: 0,
+          paidAmount: 0,
+          balanceDue: 0,
+          profit: 0,
+        });
+      }
+    }
+
+    for (const doc of data.documents) {
+      if (doc.status === 'void') continue;
+      if (doc.docType !== 'bill' && doc.docType !== 'purchase_return') continue;
+      if (!inDateRange(doc.issueDate, fromDate, toDate)) continue;
+
+      const key = doc.contactId || `name:${doc.contactName}`;
+      let row = map.get(key);
+      if (!row) {
+        row = {
+          id: key,
+          name: doc.contactName || 'New Company',
+          phone: doc.contactPhone || '',
+          email: '',
+          docCount: 0,
+          totalAmount: 0,
+          paidAmount: 0,
+          balanceDue: 0,
+          profit: 0,
+        };
+        map.set(key, row);
+      }
+
+      if (doc.docType === 'bill') {
+        row.docCount += 1;
+        row.totalAmount = round2(row.totalAmount + doc.totalAmount);
+        row.paidAmount = round2(row.paidAmount + doc.amountPaid);
+        row.balanceDue = round2(row.balanceDue + Math.max(0, doc.totalAmount - doc.amountPaid));
+      } else {
+        row.totalAmount = round2(row.totalAmount - doc.totalAmount);
+      }
+    }
+
+    return Array.from(map.values()).sort(
+      (a, b) => b.totalAmount - a.totalAmount || a.name.localeCompare(b.name)
+    );
+  }, [data.contacts, data.documents, fromDate, toDate]);
+
+  const vendorTotals = useMemo(
+    () =>
+      vendorReport.reduce(
+        (acc, r) => ({
+          docCount: acc.docCount + r.docCount,
+          totalAmount: round2(acc.totalAmount + r.totalAmount),
+          paidAmount: round2(acc.paidAmount + r.paidAmount),
+          balanceDue: round2(acc.balanceDue + r.balanceDue),
+        }),
+        { docCount: 0, totalAmount: 0, paidAmount: 0, balanceDue: 0 }
+      ),
+    [vendorReport]
+  );
+
+  // Product Report (all product names + purchased, sold, profit for selected period)
+  const productReport = useMemo<ProductReportRow[]>(() => {
+    const byId = new Map<string, ProductReportRow>();
+    const byLowerName = new Map<string, ProductReportRow>();
+
+    for (const product of data.products) {
+      const entry: ProductReportRow = {
+        product,
+        qtyPurchased: 0,
+        purchaseValue: 0,
+        qtySold: 0,
+        salesValue: 0,
+        profitEarned: 0,
+        activity: [],
+      };
+      byId.set(product.id, entry);
+      const normName = product.name.trim().toLowerCase();
+      if (normName && !byLowerName.has(normName)) {
+        byLowerName.set(normName, entry);
+      }
+    }
+
+    for (const doc of data.documents) {
+      if (doc.status === 'void') continue;
+      if (
+        doc.docType !== 'invoice' &&
+        doc.docType !== 'sales_return' &&
+        doc.docType !== 'bill' &&
+        doc.docType !== 'purchase_return'
+      ) {
+        continue;
+      }
+      if (!inDateRange(doc.issueDate, fromDate, toDate)) continue;
+
+      for (const li of doc.lineItems) {
+        const matched =
+          (li.productId ? byId.get(li.productId) : undefined) ||
+          byLowerName.get((li.description || '').trim().toLowerCase());
+        if (!matched) continue;
+
+        const qty = Number(li.quantity) || 0;
+        const lineAmount = Number(li.lineTotal ?? li.netAmount) || 0;
+        const netRevenue = Number(li.netAmount ?? li.lineTotal) || 0;
+        const unitCost =
+          Number(li.costPrice) > 0 ? Number(li.costPrice) : matched.product.costPrice || 0;
+        const computedLineProfit =
+          li.lineProfit !== undefined ? li.lineProfit : round2(netRevenue - unitCost * qty);
+
+        if (doc.docType === 'bill') {
+          matched.qtyPurchased = round2(matched.qtyPurchased + qty);
+          matched.purchaseValue = round2(matched.purchaseValue + lineAmount);
+          matched.activity.push({
+            docId: doc.id,
+            docNumber: doc.docNumber,
+            docType: doc.docType,
+            issueDate: doc.issueDate,
+            contactName: doc.contactName,
+            quantity: qty,
+            amount: lineAmount,
+            profit: 0,
+          });
+        } else if (doc.docType === 'purchase_return') {
+          matched.qtyPurchased = round2(matched.qtyPurchased - qty);
+          matched.purchaseValue = round2(matched.purchaseValue - lineAmount);
+          matched.activity.push({
+            docId: doc.id,
+            docNumber: doc.docNumber,
+            docType: doc.docType,
+            issueDate: doc.issueDate,
+            contactName: doc.contactName,
+            quantity: -qty,
+            amount: -lineAmount,
+            profit: 0,
+          });
+        } else if (doc.docType === 'invoice') {
+          matched.qtySold = round2(matched.qtySold + qty);
+          matched.salesValue = round2(matched.salesValue + lineAmount);
+          matched.profitEarned = round2(matched.profitEarned + computedLineProfit);
+          matched.activity.push({
+            docId: doc.id,
+            docNumber: doc.docNumber,
+            docType: doc.docType,
+            issueDate: doc.issueDate,
+            contactName: doc.contactName,
+            quantity: qty,
+            amount: lineAmount,
+            profit: computedLineProfit,
+          });
+        } else if (doc.docType === 'sales_return') {
+          matched.qtySold = round2(matched.qtySold - qty);
+          matched.salesValue = round2(matched.salesValue - lineAmount);
+          matched.profitEarned = round2(matched.profitEarned - computedLineProfit);
+          matched.activity.push({
+            docId: doc.id,
+            docNumber: doc.docNumber,
+            docType: doc.docType,
+            issueDate: doc.issueDate,
+            contactName: doc.contactName,
+            quantity: -qty,
+            amount: -lineAmount,
+            profit: -computedLineProfit,
+          });
+        }
+      }
+    }
+
+    return Array.from(byId.values())
+      .map((entry) => ({
+        ...entry,
+        activity: entry.activity.sort(
+          (a, b) => b.issueDate.localeCompare(a.issueDate) || b.docNumber.localeCompare(a.docNumber)
+        ),
+      }))
+      .sort((a, b) => a.product.name.localeCompare(b.product.name));
+  }, [data.products, data.documents, fromDate, toDate]);
+
+  const filteredProductReport = useMemo(() => {
+    const q = productSearch.trim().toLowerCase();
+    if (!q) return productReport;
+    return productReport.filter((row) => row.product.name.toLowerCase().includes(q));
+  }, [productReport, productSearch]);
+
+  const selectedProductReport = useMemo(
+    () => (selectedProductId ? productReport.find((r) => r.product.id === selectedProductId) || null : null),
+    [productReport, selectedProductId]
+  );
+
+  const productTotals = useMemo(
+    () =>
+      filteredProductReport.reduce(
+        (acc, r) => ({
+          qtyPurchased: round2(acc.qtyPurchased + r.qtyPurchased),
+          qtySold: round2(acc.qtySold + r.qtySold),
+          profitEarned: round2(acc.profitEarned + r.profitEarned),
+        }),
+        { qtyPurchased: 0, qtySold: 0, profitEarned: 0 }
+      ),
+    [filteredProductReport]
+  );
+
+  const periodSubtitle = `${fromDate || 'Inception'} to ${toDate || todayIso()}`;
 
   const buildActiveReportPayload = () => {
     if (report === 'balance') {
@@ -91,7 +460,7 @@ export function ReportsView() {
       ];
       return {
         title: 'Profit and Loss Statement',
-        subtitle: `${fromDate || 'Inception'} to ${toDate || todayIso()}`,
+        subtitle: periodSubtitle,
         headers: ['Category', 'Account', 'Amount'],
         rows,
         summary: [
@@ -103,6 +472,68 @@ export function ReportsView() {
       };
     }
 
+    if (report === 'customers') {
+      return {
+        title: 'Customer Report',
+        subtitle: periodSubtitle,
+        headers: ['Customer', 'Invoices', 'Net Sales', 'Paid', 'Balance Due', 'Profit'],
+        rows: customerReport.map((r) => [
+          r.name,
+          r.docCount,
+          formatCurrency(r.totalAmount, currency),
+          formatCurrency(r.paidAmount, currency),
+          formatCurrency(r.balanceDue, currency),
+          formatCurrency(r.profit, currency),
+        ]),
+        summary: [
+          ['Total Sales', formatCurrency(customerTotals.totalAmount, currency)],
+          ['Total Paid', formatCurrency(customerTotals.paidAmount, currency)],
+          ['Total Balance Due', formatCurrency(customerTotals.balanceDue, currency)],
+          ['Total Profit', formatCurrency(customerTotals.profit, currency)],
+        ] as Array<[string, string]>,
+      };
+    }
+
+    if (report === 'vendors') {
+      return {
+        title: 'Vendor Report',
+        subtitle: periodSubtitle,
+        headers: ['Vendor', 'Bills', 'Net Purchases', 'Paid', 'Balance Due'],
+        rows: vendorReport.map((r) => [
+          r.name,
+          r.docCount,
+          formatCurrency(r.totalAmount, currency),
+          formatCurrency(r.paidAmount, currency),
+          formatCurrency(r.balanceDue, currency),
+        ]),
+        summary: [
+          ['Total Purchases', formatCurrency(vendorTotals.totalAmount, currency)],
+          ['Total Paid', formatCurrency(vendorTotals.paidAmount, currency)],
+          ['Total Balance Due', formatCurrency(vendorTotals.balanceDue, currency)],
+        ] as Array<[string, string]>,
+      };
+    }
+
+    if (report === 'products') {
+      return {
+        title: 'Product Report',
+        subtitle: periodSubtitle,
+        headers: ['Product', 'Current Stock', 'Qty Purchased', 'Qty Sold', 'Profit Earned'],
+        rows: filteredProductReport.map((r) => [
+          r.product.name,
+          r.product.trackInventory ? r.product.stockQty : 'Service',
+          r.qtyPurchased,
+          r.qtySold,
+          formatCurrency(r.profitEarned, currency),
+        ]),
+        summary: [
+          ['Total Qty Purchased', String(productTotals.qtyPurchased)],
+          ['Total Qty Sold', String(productTotals.qtySold)],
+          ['Total Profit Earned', formatCurrency(productTotals.profitEarned, currency)],
+        ] as Array<[string, string]>,
+      };
+    }
+
     const rows: Array<Array<string | number>> = [
       ...cf.operating.map((i) => ['Operating', i.label, formatCurrency(i.amount, currency)]),
       ...cf.investing.map((i) => ['Investing', i.label, formatCurrency(i.amount, currency)]),
@@ -110,7 +541,7 @@ export function ReportsView() {
     ];
     return {
       title: 'Cash Flow Statement',
-      subtitle: `${fromDate || 'Inception'} to ${toDate || todayIso()}`,
+      subtitle: periodSubtitle,
       headers: ['Activity', 'Description', 'Amount'],
       rows,
       summary: [
@@ -124,11 +555,11 @@ export function ReportsView() {
 
   const handleExportPdf = () => {
     const p = buildActiveReportPayload();
-    downloadReportPdf(p.title, p.subtitle, p.headers, p.rows, data.settings, p.summary);
+    downloadReportPdf(p.title, p.subtitle, p.headers, p.rows, effectiveSettings, p.summary);
   };
 
   const handleExportExcel = () => {
-    exportSheetToExcel(`Financial_Statements_${toDate || todayIso()}`, [
+    exportSheetToExcel(`Financial_Reports_${toDate || todayIso()}`, [
       {
         name: 'Balance Sheet',
         rows: [
@@ -154,17 +585,54 @@ export function ReportsView() {
           ...cf.financing.map((i) => ({ Activity: 'Financing', Description: i.label, Amount: i.amount })),
         ],
       },
+      {
+        name: 'Customers',
+        rows: customerReport.map((r) => ({
+          Customer: r.name,
+          Phone: r.phone,
+          Email: r.email,
+          Invoices: r.docCount,
+          NetSales: r.totalAmount,
+          Paid: r.paidAmount,
+          BalanceDue: r.balanceDue,
+          Profit: r.profit,
+        })),
+      },
+      {
+        name: 'Vendors',
+        rows: vendorReport.map((r) => ({
+          Vendor: r.name,
+          Phone: r.phone,
+          Email: r.email,
+          Bills: r.docCount,
+          NetPurchases: r.totalAmount,
+          Paid: r.paidAmount,
+          BalanceDue: r.balanceDue,
+        })),
+      },
+      {
+        name: 'Products',
+        rows: productReport.map((r) => ({
+          Product: r.product.name,
+          CurrentStock: r.product.trackInventory ? r.product.stockQty : 'Service',
+          QtyPurchased: r.qtyPurchased,
+          PurchaseValue: r.purchaseValue,
+          QtySold: r.qtySold,
+          SalesValue: r.salesValue,
+          ProfitEarned: r.profitEarned,
+        })),
+      },
     ]);
   };
 
   const handleWhatsAppReport = async () => {
     const p = buildActiveReportPayload();
-    const pdf = generateReportPdf(p.title, p.subtitle, p.headers, p.rows, data.settings, p.summary);
+    const pdf = generateReportPdf(p.title, p.subtitle, p.headers, p.rows, effectiveSettings, p.summary);
     const summaryText = p.summary.map(([k, v]) => `${k}: ${v}`).join('\n');
     const result = await sharePdfViaWhatsApp(
       pdf,
       `${p.title}_${toDate || todayIso()}`,
-      `${data.settings.businessName} — ${p.title} (${p.subtitle})\n${summaryText}`
+      `${businessName} — ${p.title} (${p.subtitle})\n${summaryText}`
     );
     setShareNote(
       result === 'native_share'
@@ -179,7 +647,7 @@ export function ReportsView() {
     setAuditError('');
     try {
       const financialSummary = {
-        businessName: data.settings.businessName,
+        businessName,
         currency,
         asOfDate: toDate,
         trialBalanceBalanced: tb.isBalanced,
@@ -230,7 +698,7 @@ export function ReportsView() {
         <div>
           <h1 className="text-2xl font-semibold tracking-tight text-slate-900">Financial Reports</h1>
           <p className="mt-1 text-sm text-slate-500">
-            Live statements computed from double-entry journals · Export PDF, Excel, print, or share on WhatsApp
+            Live statements, customer &amp; vendor summaries, and product profitability · Export PDF, Excel, print, or share on WhatsApp
           </p>
         </div>
 
@@ -268,11 +736,14 @@ export function ReportsView() {
             { id: 'balance', label: 'Balance Sheet' },
             { id: 'pnl', label: 'Profit & Loss' },
             { id: 'cashflow', label: 'Cash Flow' },
+            { id: 'customers', label: 'Customers' },
+            { id: 'vendors', label: 'Vendors' },
+            { id: 'products', label: 'Products' },
             { id: 'audit', label: 'Audit Review' },
           ].map((item) => (
             <button
               key={item.id}
-              onClick={() => setReport(item.id as typeof report)}
+              onClick={() => setReport(item.id as ReportTab)}
               className={`px-3 py-1.5 text-xs font-medium rounded-md whitespace-nowrap ${
                 report === item.id ? 'bg-white text-slate-900 shadow-sm' : 'text-slate-600 hover:text-slate-900'
               }`}
@@ -297,7 +768,7 @@ export function ReportsView() {
           <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-2 border-b border-slate-200 pb-4">
             <div>
               <h2 className="text-xl font-semibold text-slate-900">Balance Sheet</h2>
-              <p className="text-xs text-slate-500 mt-0.5">{data.settings.businessName} · As of {toDate}</p>
+              <p className="text-xs text-slate-500 mt-0.5">{businessName} · As of {toDate}</p>
             </div>
             <span className={`text-xs font-medium ${bs.isBalanced ? 'text-emerald-700' : 'text-red-700'}`}>
               {bs.isBalanced ? 'Balanced (A = L + E)' : 'Check Trial Balance'}
@@ -359,7 +830,7 @@ export function ReportsView() {
               </div>
 
               <div className="pt-3 border-t border-slate-300 flex justify-between font-semibold text-sm">
-                <span>Total Liabilities & Equity</span>
+                <span>Total Liabilities &amp; Equity</span>
                 <span className="font-mono tabular-nums">{formatCurrency(bs.liabilitiesAndEquity, currency)}</span>
               </div>
             </section>
@@ -373,7 +844,7 @@ export function ReportsView() {
           <div className="border-b border-slate-200 pb-4">
             <h2 className="text-xl font-semibold text-slate-900">Profit and Loss Statement</h2>
             <p className="text-xs text-slate-500 mt-0.5">
-              {data.settings.businessName} · {fromDate || 'Inception'} to {toDate}
+              {businessName} · {periodSubtitle}
             </p>
           </div>
 
@@ -436,7 +907,7 @@ export function ReportsView() {
             <div>
               <h2 className="text-xl font-semibold text-slate-900">Cash Flow Statement</h2>
               <p className="text-xs text-slate-500 mt-0.5">
-                {data.settings.businessName} · Direct method from cash & bank postings
+                {businessName} · {periodSubtitle}
               </p>
             </div>
             <div className="sm:text-right font-mono tabular-nums text-xs text-slate-600">
@@ -479,13 +950,488 @@ export function ReportsView() {
         </div>
       )}
 
+      {/* Customer Report */}
+      {report === 'customers' && (
+        <div className="bg-white border border-slate-200 rounded-xl p-4 sm:p-8 space-y-5 print-surface">
+          <div className="border-b border-slate-200 pb-4 flex flex-col sm:flex-row sm:items-start justify-between gap-2">
+            <div>
+              <h2 className="text-xl font-semibold text-slate-900">Customer Report</h2>
+              <p className="text-xs text-slate-500 mt-0.5">
+                {businessName} · {periodSubtitle}
+              </p>
+            </div>
+            <div className="text-xs text-slate-600 sm:text-right">
+              Customers: <span className="font-mono font-semibold text-slate-900">{customerReport.length}</span>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+            <div className="p-3 bg-slate-50 border border-slate-200 rounded-lg">
+              <p className="text-[11px] font-medium text-slate-500">Total Sales</p>
+              <p className="text-sm font-mono font-semibold text-slate-900 mt-0.5 tabular-nums">
+                {formatCurrency(customerTotals.totalAmount, currency)}
+              </p>
+            </div>
+            <div className="p-3 bg-slate-50 border border-slate-200 rounded-lg">
+              <p className="text-[11px] font-medium text-slate-500">Total Paid</p>
+              <p className="text-sm font-mono font-semibold text-emerald-700 mt-0.5 tabular-nums">
+                {formatCurrency(customerTotals.paidAmount, currency)}
+              </p>
+            </div>
+            <div className="p-3 bg-slate-50 border border-slate-200 rounded-lg">
+              <p className="text-[11px] font-medium text-slate-500">Balance Due</p>
+              <p className="text-sm font-mono font-semibold text-amber-700 mt-0.5 tabular-nums">
+                {formatCurrency(customerTotals.balanceDue, currency)}
+              </p>
+            </div>
+            <div className="p-3 bg-slate-50 border border-slate-200 rounded-lg">
+              <p className="text-[11px] font-medium text-slate-500">Total Profit</p>
+              <p
+                className={`text-sm font-mono font-semibold mt-0.5 tabular-nums ${
+                  customerTotals.profit >= 0 ? 'text-emerald-700' : 'text-red-700'
+                }`}
+              >
+                {formatCurrency(customerTotals.profit, currency)}
+              </p>
+            </div>
+          </div>
+
+          <div className="overflow-x-auto">
+            <table className="w-full text-sm text-left">
+              <thead className="bg-slate-50 border-y border-slate-200 text-xs font-medium text-slate-500">
+                <tr>
+                  <th className="py-2.5 px-3">Customer</th>
+                  <th className="py-2.5 px-3 text-right">Invoices</th>
+                  <th className="py-2.5 px-3 text-right">Net Sales</th>
+                  <th className="py-2.5 px-3 text-right">Paid</th>
+                  <th className="py-2.5 px-3 text-right">Balance Due</th>
+                  <th className="py-2.5 px-3 text-right">Profit</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100">
+                {customerReport.length === 0 ? (
+                  <tr>
+                    <td colSpan={6} className="py-8 px-3 text-center text-slate-500">
+                      No customer records found.
+                    </td>
+                  </tr>
+                ) : (
+                  customerReport.map((row) => (
+                    <tr key={row.id} className="hover:bg-slate-50">
+                      <td className="py-2.5 px-3">
+                        <p className="font-medium text-slate-900">{row.name}</p>
+                        {(row.phone || row.email) && (
+                          <p className="text-[11px] text-slate-500">
+                            {[row.phone, row.email].filter(Boolean).join(' · ')}
+                          </p>
+                        )}
+                      </td>
+                      <td className="py-2.5 px-3 text-right font-mono tabular-nums text-slate-600">
+                        {row.docCount}
+                      </td>
+                      <td className="py-2.5 px-3 text-right font-mono tabular-nums font-medium text-slate-900">
+                        {formatCurrency(row.totalAmount, currency)}
+                      </td>
+                      <td className="py-2.5 px-3 text-right font-mono tabular-nums text-emerald-700">
+                        {formatCurrency(row.paidAmount, currency)}
+                      </td>
+                      <td className="py-2.5 px-3 text-right font-mono tabular-nums text-slate-700">
+                        {formatCurrency(row.balanceDue, currency)}
+                      </td>
+                      <td
+                        className={`py-2.5 px-3 text-right font-mono tabular-nums font-medium ${
+                          row.profit >= 0 ? 'text-emerald-700' : 'text-red-700'
+                        }`}
+                      >
+                        {formatCurrency(row.profit, currency)}
+                      </td>
+                    </tr>
+                  ))
+                )}
+              </tbody>
+              {customerReport.length > 0 && (
+                <tfoot className="border-t-2 border-slate-200 bg-slate-50 font-semibold text-sm">
+                  <tr>
+                    <td className="py-2.5 px-3 text-slate-900">Total</td>
+                    <td className="py-2.5 px-3 text-right font-mono tabular-nums text-slate-900">
+                      {customerTotals.docCount}
+                    </td>
+                    <td className="py-2.5 px-3 text-right font-mono tabular-nums text-slate-900">
+                      {formatCurrency(customerTotals.totalAmount, currency)}
+                    </td>
+                    <td className="py-2.5 px-3 text-right font-mono tabular-nums text-emerald-700">
+                      {formatCurrency(customerTotals.paidAmount, currency)}
+                    </td>
+                    <td className="py-2.5 px-3 text-right font-mono tabular-nums text-slate-900">
+                      {formatCurrency(customerTotals.balanceDue, currency)}
+                    </td>
+                    <td
+                      className={`py-2.5 px-3 text-right font-mono tabular-nums ${
+                        customerTotals.profit >= 0 ? 'text-emerald-700' : 'text-red-700'
+                      }`}
+                    >
+                      {formatCurrency(customerTotals.profit, currency)}
+                    </td>
+                  </tr>
+                </tfoot>
+              )}
+            </table>
+          </div>
+        </div>
+      )}
+
+      {/* Vendor Report */}
+      {report === 'vendors' && (
+        <div className="bg-white border border-slate-200 rounded-xl p-4 sm:p-8 space-y-5 print-surface">
+          <div className="border-b border-slate-200 pb-4 flex flex-col sm:flex-row sm:items-start justify-between gap-2">
+            <div>
+              <h2 className="text-xl font-semibold text-slate-900">Vendor Report</h2>
+              <p className="text-xs text-slate-500 mt-0.5">
+                {businessName} · {periodSubtitle}
+              </p>
+            </div>
+            <div className="text-xs text-slate-600 sm:text-right">
+              Vendors: <span className="font-mono font-semibold text-slate-900">{vendorReport.length}</span>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+            <div className="p-3 bg-slate-50 border border-slate-200 rounded-lg">
+              <p className="text-[11px] font-medium text-slate-500">Total Purchases</p>
+              <p className="text-sm font-mono font-semibold text-slate-900 mt-0.5 tabular-nums">
+                {formatCurrency(vendorTotals.totalAmount, currency)}
+              </p>
+            </div>
+            <div className="p-3 bg-slate-50 border border-slate-200 rounded-lg">
+              <p className="text-[11px] font-medium text-slate-500">Total Paid</p>
+              <p className="text-sm font-mono font-semibold text-emerald-700 mt-0.5 tabular-nums">
+                {formatCurrency(vendorTotals.paidAmount, currency)}
+              </p>
+            </div>
+            <div className="p-3 bg-slate-50 border border-slate-200 rounded-lg">
+              <p className="text-[11px] font-medium text-slate-500">Balance Due</p>
+              <p className="text-sm font-mono font-semibold text-amber-700 mt-0.5 tabular-nums">
+                {formatCurrency(vendorTotals.balanceDue, currency)}
+              </p>
+            </div>
+          </div>
+
+          <div className="overflow-x-auto">
+            <table className="w-full text-sm text-left">
+              <thead className="bg-slate-50 border-y border-slate-200 text-xs font-medium text-slate-500">
+                <tr>
+                  <th className="py-2.5 px-3">Vendor</th>
+                  <th className="py-2.5 px-3 text-right">Bills</th>
+                  <th className="py-2.5 px-3 text-right">Net Purchases</th>
+                  <th className="py-2.5 px-3 text-right">Paid</th>
+                  <th className="py-2.5 px-3 text-right">Balance Due</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100">
+                {vendorReport.length === 0 ? (
+                  <tr>
+                    <td colSpan={5} className="py-8 px-3 text-center text-slate-500">
+                      No vendor records found.
+                    </td>
+                  </tr>
+                ) : (
+                  vendorReport.map((row) => (
+                    <tr key={row.id} className="hover:bg-slate-50">
+                      <td className="py-2.5 px-3">
+                        <p className="font-medium text-slate-900">{row.name}</p>
+                        {(row.phone || row.email) && (
+                          <p className="text-[11px] text-slate-500">
+                            {[row.phone, row.email].filter(Boolean).join(' · ')}
+                          </p>
+                        )}
+                      </td>
+                      <td className="py-2.5 px-3 text-right font-mono tabular-nums text-slate-600">
+                        {row.docCount}
+                      </td>
+                      <td className="py-2.5 px-3 text-right font-mono tabular-nums font-medium text-slate-900">
+                        {formatCurrency(row.totalAmount, currency)}
+                      </td>
+                      <td className="py-2.5 px-3 text-right font-mono tabular-nums text-emerald-700">
+                        {formatCurrency(row.paidAmount, currency)}
+                      </td>
+                      <td className="py-2.5 px-3 text-right font-mono tabular-nums text-slate-700">
+                        {formatCurrency(row.balanceDue, currency)}
+                      </td>
+                    </tr>
+                  ))
+                )}
+              </tbody>
+              {vendorReport.length > 0 && (
+                <tfoot className="border-t-2 border-slate-200 bg-slate-50 font-semibold text-sm">
+                  <tr>
+                    <td className="py-2.5 px-3 text-slate-900">Total</td>
+                    <td className="py-2.5 px-3 text-right font-mono tabular-nums text-slate-900">
+                      {vendorTotals.docCount}
+                    </td>
+                    <td className="py-2.5 px-3 text-right font-mono tabular-nums text-slate-900">
+                      {formatCurrency(vendorTotals.totalAmount, currency)}
+                    </td>
+                    <td className="py-2.5 px-3 text-right font-mono tabular-nums text-emerald-700">
+                      {formatCurrency(vendorTotals.paidAmount, currency)}
+                    </td>
+                    <td className="py-2.5 px-3 text-right font-mono tabular-nums text-slate-900">
+                      {formatCurrency(vendorTotals.balanceDue, currency)}
+                    </td>
+                  </tr>
+                </tfoot>
+              )}
+            </table>
+          </div>
+        </div>
+      )}
+
+      {/* Product Report */}
+      {report === 'products' && (
+        <div className="bg-white border border-slate-200 rounded-xl p-4 sm:p-8 space-y-5 print-surface">
+          <div className="border-b border-slate-200 pb-4 flex flex-col sm:flex-row sm:items-start justify-between gap-2">
+            <div>
+              <h2 className="text-xl font-semibold text-slate-900">Product Report</h2>
+              <p className="text-xs text-slate-500 mt-0.5">
+                {businessName} · {periodSubtitle} · Click any product name to view item details
+              </p>
+            </div>
+            <div className="text-xs text-slate-600 sm:text-right">
+              Products: <span className="font-mono font-semibold text-slate-900">{filteredProductReport.length}</span>
+            </div>
+          </div>
+
+          <div className="relative max-w-sm no-print">
+            <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+            <input
+              value={productSearch}
+              onChange={(e) => setProductSearch(e.target.value)}
+              placeholder="Search product name..."
+              className="w-full pl-9 pr-3 py-2 text-sm bg-white border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-teal-600/20 focus:border-teal-600"
+            />
+          </div>
+
+          <div className="overflow-x-auto">
+            <table className="w-full text-sm text-left">
+              <thead className="bg-slate-50 border-y border-slate-200 text-xs font-medium text-slate-500">
+                <tr>
+                  <th className="py-2.5 px-3">Product Name</th>
+                  <th className="py-2.5 px-3 text-right">Stock on Hand</th>
+                  <th className="py-2.5 px-3 text-right">Qty Purchased</th>
+                  <th className="py-2.5 px-3 text-right">Qty Sold</th>
+                  <th className="py-2.5 px-3 text-right">Profit Earned</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100">
+                {filteredProductReport.length === 0 ? (
+                  <tr>
+                    <td colSpan={5} className="py-8 px-3 text-center text-slate-500">
+                      No products found.
+                    </td>
+                  </tr>
+                ) : (
+                  filteredProductReport.map((row) => (
+                    <tr key={row.product.id} className="hover:bg-slate-50">
+                      <td className="py-2.5 px-3">
+                        <button
+                          type="button"
+                          onClick={() => setSelectedProductId(row.product.id)}
+                          className="font-medium text-teal-700 hover:text-teal-900 hover:underline text-left"
+                        >
+                          {row.product.name}
+                        </button>
+                      </td>
+                      <td className="py-2.5 px-3 text-right font-mono tabular-nums text-slate-600">
+                        {row.product.trackInventory ? row.product.stockQty : 'Service'}
+                      </td>
+                      <td className="py-2.5 px-3 text-right font-mono tabular-nums text-slate-900">
+                        {row.qtyPurchased}
+                      </td>
+                      <td className="py-2.5 px-3 text-right font-mono tabular-nums text-slate-900">
+                        {row.qtySold}
+                      </td>
+                      <td
+                        className={`py-2.5 px-3 text-right font-mono tabular-nums font-medium ${
+                          row.profitEarned >= 0 ? 'text-emerald-700' : 'text-red-700'
+                        }`}
+                      >
+                        {formatCurrency(row.profitEarned, currency)}
+                      </td>
+                    </tr>
+                  ))
+                )}
+              </tbody>
+              {filteredProductReport.length > 0 && (
+                <tfoot className="border-t-2 border-slate-200 bg-slate-50 font-semibold text-sm">
+                  <tr>
+                    <td className="py-2.5 px-3 text-slate-900">Total</td>
+                    <td className="py-2.5 px-3 text-right text-slate-400">—</td>
+                    <td className="py-2.5 px-3 text-right font-mono tabular-nums text-slate-900">
+                      {productTotals.qtyPurchased}
+                    </td>
+                    <td className="py-2.5 px-3 text-right font-mono tabular-nums text-slate-900">
+                      {productTotals.qtySold}
+                    </td>
+                    <td
+                      className={`py-2.5 px-3 text-right font-mono tabular-nums ${
+                        productTotals.profitEarned >= 0 ? 'text-emerald-700' : 'text-red-700'
+                      }`}
+                    >
+                      {formatCurrency(productTotals.profitEarned, currency)}
+                    </td>
+                  </tr>
+                </tfoot>
+              )}
+            </table>
+          </div>
+        </div>
+      )}
+
+      {/* Selected Product Detail Modal */}
+      {selectedProductReport && (
+        <div className="fixed inset-0 z-50 bg-white sm:bg-slate-900/40 flex items-stretch sm:items-center justify-center p-0 sm:p-4 overflow-y-auto no-print">
+          <div className="bg-white border-0 sm:border sm:border-slate-200 rounded-none sm:rounded-xl w-full max-w-2xl min-h-[100dvh] sm:min-h-0 p-4 sm:p-6 space-y-5 sm:max-h-[90vh] overflow-y-auto">
+            <div className="flex items-start justify-between gap-3 border-b border-slate-200 pb-3">
+              <div className="min-w-0">
+                <p className="text-xs font-medium text-teal-700 uppercase tracking-wide">Product Summary</p>
+                <h3 className="text-lg font-semibold text-slate-900 mt-0.5 break-words">
+                  {selectedProductReport.product.name}
+                </h3>
+                <p className="text-xs text-slate-500 mt-0.5">
+                  {businessName} · {periodSubtitle}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setSelectedProductId(null)}
+                className="text-slate-400 hover:text-slate-700 p-1 shrink-0"
+                aria-label="Close"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+              <div className="p-4 bg-slate-50 border border-slate-200 rounded-lg">
+                <p className="text-xs font-medium text-slate-500">Total Qty Purchased</p>
+                <p className="text-2xl font-mono font-semibold text-slate-900 mt-1 tabular-nums">
+                  {selectedProductReport.qtyPurchased}
+                </p>
+                <p className="text-[11px] text-slate-500 mt-1 font-mono tabular-nums">
+                  {formatCurrency(selectedProductReport.purchaseValue, currency)}
+                </p>
+              </div>
+              <div className="p-4 bg-slate-50 border border-slate-200 rounded-lg">
+                <p className="text-xs font-medium text-slate-500">Total Qty Sold</p>
+                <p className="text-2xl font-mono font-semibold text-slate-900 mt-1 tabular-nums">
+                  {selectedProductReport.qtySold}
+                </p>
+                <p className="text-[11px] text-slate-500 mt-1 font-mono tabular-nums">
+                  {formatCurrency(selectedProductReport.salesValue, currency)}
+                </p>
+              </div>
+              <div className="p-4 bg-slate-50 border border-slate-200 rounded-lg">
+                <p className="text-xs font-medium text-slate-500">Total Profit Earned</p>
+                <p
+                  className={`text-2xl font-mono font-semibold mt-1 tabular-nums ${
+                    selectedProductReport.profitEarned >= 0 ? 'text-emerald-700' : 'text-red-700'
+                  }`}
+                >
+                  {formatCurrency(selectedProductReport.profitEarned, currency)}
+                </p>
+                <p className="text-[11px] text-slate-500 mt-1">
+                  Stock on hand:{' '}
+                  <span className="font-mono font-medium text-slate-700">
+                    {selectedProductReport.product.trackInventory
+                      ? selectedProductReport.product.stockQty
+                      : 'Service'}
+                  </span>
+                </p>
+              </div>
+            </div>
+
+            <div className="space-y-2">
+              <h4 className="text-xs font-semibold text-slate-700 uppercase tracking-wide">
+                Transactions in Selected Period ({selectedProductReport.activity.length})
+              </h4>
+              <div className="border border-slate-200 rounded-lg overflow-x-auto">
+                <table className="w-full text-xs text-left">
+                  <thead className="bg-slate-50 border-b border-slate-200 text-slate-500">
+                    <tr>
+                      <th className="py-2 px-3">Date</th>
+                      <th className="py-2 px-3">Document</th>
+                      <th className="py-2 px-3">Party</th>
+                      <th className="py-2 px-3 text-right">Qty</th>
+                      <th className="py-2 px-3 text-right">Amount</th>
+                      <th className="py-2 px-3 text-right">Profit</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100">
+                    {selectedProductReport.activity.length === 0 ? (
+                      <tr>
+                        <td colSpan={6} className="py-6 px-3 text-center text-slate-500">
+                          No purchases or sales recorded for this item in the selected period.
+                        </td>
+                      </tr>
+                    ) : (
+                      selectedProductReport.activity.map((entry, idx) => (
+                        <tr key={`${entry.docId}-${idx}`}>
+                          <td className="py-2 px-3 font-mono tabular-nums text-slate-500 whitespace-nowrap">
+                            {entry.issueDate}
+                          </td>
+                          <td className="py-2 px-3 whitespace-nowrap">
+                            <span className="font-mono font-medium text-slate-900">{entry.docNumber}</span>
+                            <span className="block text-[10px] text-slate-500">
+                              {docTypeLabel(entry.docType)}
+                            </span>
+                          </td>
+                          <td className="py-2 px-3 text-slate-700">{entry.contactName}</td>
+                          <td className="py-2 px-3 text-right font-mono tabular-nums text-slate-900">
+                            {entry.quantity}
+                          </td>
+                          <td className="py-2 px-3 text-right font-mono tabular-nums text-slate-900">
+                            {formatCurrency(entry.amount, currency)}
+                          </td>
+                          <td
+                            className={`py-2 px-3 text-right font-mono tabular-nums font-medium ${
+                              entry.docType === 'bill' || entry.docType === 'purchase_return'
+                                ? 'text-slate-400'
+                                : entry.profit >= 0
+                                ? 'text-emerald-700'
+                                : 'text-red-700'
+                            }`}
+                          >
+                            {entry.docType === 'bill' || entry.docType === 'purchase_return'
+                              ? '—'
+                              : formatCurrency(entry.profit, currency)}
+                          </td>
+                        </tr>
+                      ))
+                    )}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+
+            <div className="flex justify-end">
+              <button
+                type="button"
+                onClick={() => setSelectedProductId(null)}
+                className="px-4 py-2 text-sm text-slate-700 border border-slate-300 rounded-lg hover:bg-slate-50"
+              >
+                Close
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* High-Thinking Audit Review */}
       {report === 'audit' && (
         <div className="bg-white border border-slate-200 rounded-xl p-6 space-y-5">
           <div className="flex items-start gap-3">
             <BrainCircuit className="w-5 h-5 text-teal-700 shrink-0 mt-0.5" />
             <div>
-              <h2 className="text-base font-semibold text-slate-900">Deep-Thinking Audit & Reconciliation Review</h2>
+              <h2 className="text-base font-semibold text-slate-900">Deep-Thinking Audit &amp; Reconciliation Review</h2>
               <p className="text-xs text-slate-500 mt-0.5">
                 Runs server-side reasoning over your live Trial Balance, Balance Sheet, AR aging, and low-stock alerts.
               </p>

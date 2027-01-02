@@ -38,11 +38,11 @@ export function buildEmptyWorkspace(actorUid = 'local-user'): WorkspaceSnapshot 
   ];
 
   const settings: OrgSettings = {
-    businessName: 'Northstar Trade Supply',
-    address: '420 Harbor Parkway, Suite 210, Seattle, WA',
-    phone: '+1-206-555-0148',
-    email: 'billing@northstartrade.example',
-    taxId: 'TAX-98-442109',
+    businessName: 'My Business',
+    address: '',
+    phone: '',
+    email: '',
+    taxId: '',
     currency: 'PKR',
     defaultTaxInclusive: false,
     invoicePrefix: 'INV',
@@ -63,6 +63,7 @@ export function buildEmptyWorkspace(actorUid = 'local-user'): WorkspaceSnapshot 
     { id: 'invoice', prefix: 'INV', nextSeq: 1, updatedAt: now, updatedBy: actorUid },
     { id: 'quotation', prefix: 'QT', nextSeq: 1, updatedAt: now, updatedBy: actorUid },
     { id: 'bill', prefix: 'BILL', nextSeq: 1, updatedAt: now, updatedBy: actorUid },
+    { id: 'purchase_order', prefix: 'PO', nextSeq: 1, updatedAt: now, updatedBy: actorUid },
     { id: 'sales_return', prefix: 'SRN', nextSeq: 1, updatedAt: now, updatedBy: actorUid },
     { id: 'purchase_return', prefix: 'PRN', nextSeq: 1, updatedAt: now, updatedBy: actorUid },
     { id: 'journal', prefix: 'JE', nextSeq: 1, updatedAt: now, updatedBy: actorUid },
@@ -363,7 +364,7 @@ export function buildSampleWorkspace(actorUid = 'local-user'): WorkspaceSnapshot
   ];
 
   const auditLogs: AuditLog[] = [
-    { id: 'log-1', action: 'SEED_SAMPLE_DATA', entityType: 'workspace', summary: 'Initialized Northstar Trade Supply sample accounting records', actorUid, actorRole: 'Admin', createdAt: now },
+    { id: 'log-1', action: 'SEED_SAMPLE_DATA', entityType: 'workspace', summary: 'Initialized LedgerCore sample accounting records', actorUid, actorRole: 'Admin', createdAt: now },
   ];
 
   return {
@@ -379,6 +380,7 @@ export function buildSampleWorkspace(actorUid = 'local-user'): WorkspaceSnapshot
       { id: 'invoice', prefix: 'INV', nextSeq: 4, updatedAt: now, updatedBy: actorUid },
       { id: 'quotation', prefix: 'QT', nextSeq: 2, updatedAt: now, updatedBy: actorUid },
       { id: 'bill', prefix: 'BILL', nextSeq: 3, updatedAt: now, updatedBy: actorUid },
+      { id: 'purchase_order', prefix: 'PO', nextSeq: 1, updatedAt: now, updatedBy: actorUid },
       { id: 'sales_return', prefix: 'SRN', nextSeq: 1, updatedAt: now, updatedBy: actorUid },
       { id: 'purchase_return', prefix: 'PRN', nextSeq: 1, updatedAt: now, updatedBy: actorUid },
       { id: 'journal', prefix: 'JE', nextSeq: 11, updatedAt: now, updatedBy: actorUid },

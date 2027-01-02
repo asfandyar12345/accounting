@@ -134,7 +134,7 @@ export function buildJournalForDocument(
   entryNumber: string,
   actorUid: string
 ): JournalEntry | null {
-  if (doc.docType === 'quotation') return null;
+  if (doc.docType === 'quotation' || doc.docType === 'purchase_order') return null;
 
   const cash = getAccountByCode(accounts, '1010');
   const ar = getAccountByCode(accounts, '1100');
@@ -616,6 +616,8 @@ export function getDocPrefix(docType: DocType, invoicePrefix = 'INV', quotePrefi
       return invoicePrefix;
     case 'bill':
       return billPrefix;
+    case 'purchase_order':
+      return 'PO';
     case 'sales_return':
       return 'SRN';
     case 'purchase_return':
@@ -631,6 +633,8 @@ export function docTypeLabel(docType: DocType): string {
       return 'Invoice';
     case 'bill':
       return 'Supplier Bill';
+    case 'purchase_order':
+      return 'Purchase Order';
     case 'sales_return':
       return 'Sales Return';
     case 'purchase_return':

@@ -5,7 +5,6 @@ import {
   MessageCircle,
   Package,
   Phone,
-  Plus,
   RefreshCw,
   Send,
   Trash2,
@@ -15,6 +14,7 @@ import { useEffect, useMemo, useState } from 'react';
 import { useLedger } from '../context/LedgerContext';
 import { formatCurrency, round2 } from '../lib/accountingEngine';
 import type {
+  AppSection,
   OnlineOrder,
   OnlineOrderItem,
   OnlineOrderStatus,
@@ -78,7 +78,20 @@ function computeLineAmounts(line: OrderLineDraft) {
   return { qty, price, discPct, gross, discount, lineTotal };
 }
 
-export function OnlineOrderView() {
+function makeEmptyOrderLine(): OrderLineDraft {
+  const id = `row-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
+  return { id, name: '', quantity: 1, salePrice: 0, discountPercent: 0 };
+}
+
+function isOrderLineFilled(line: OrderLineDraft): boolean {
+  return Boolean(line.productId) || (line.name.trim().length > 0 && Number(line.salePrice) > 0);
+}
+
+interface OnlineOrderViewProps {
+  onNavigate?: (section: AppSection) => void;
+}
+
+export function OnlineOrderView({ onNavigate }: OnlineOrderViewProps) {
   const {
     data,
     actorUid,
@@ -87,6 +100,7 @@ export function OnlineOrderView() {
     loadSellerCatalog,
     submitOnlineOrder,
     updateOnlineOrderStatus,
+    requestInvoiceFromOrder,
     onlineOrderTabRequest,
   } = useLedger();
 
@@ -129,7 +143,7 @@ export function OnlineOrderView() {
   const [selectedWholesalerUid, setSelectedWholesalerUid] = useState<string>(
     wholesalers[0]?.ownerUid || ''
   );
-  const [orderLines, setOrderLines] = useState<OrderLineDraft[]>([]);
+  const [orderLines, setOrderLines] = useState<OrderLineDraft[]>(() => [makeEmptyOrderLine()]);
   const [buyerBusinessName, setBuyerBusinessName] = useState(
     profile?.businessName || data.settings.businessName || ''
   );
@@ -253,7 +267,7 @@ export function OnlineOrderView() {
 
   const handleWholesalerChange = (uid: string) => {
     setSelectedWholesalerUid(uid);
-    setOrderLines([]);
+    setOrderLines([makeEmptyOrderLine()]);
     setLastOrder(null);
   };
 
@@ -274,16 +288,24 @@ export function OnlineOrderView() {
     }
   };
 
-  const addOrderLine = () => {
-    const id = `row-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
-    setOrderLines((prev) => [
-      ...prev,
-      { id, name: '', quantity: 1, salePrice: 0, discountPercent: 0 },
-    ]);
+  const updateOrderLine = (idx: number, patch: Partial<OrderLineDraft>) => {
+    setOrderLines((prev) => {
+      const next = prev.map((line, i) => (i === idx ? { ...line, ...patch } : line));
+      if (idx === next.length - 1 && isOrderLineFilled(next[idx])) {
+        next.push(makeEmptyOrderLine());
+      }
+      return next;
+    });
   };
 
-  const updateOrderLine = (idx: number, patch: Partial<OrderLineDraft>) => {
-    setOrderLines((prev) => prev.map((line, i) => (i === idx ? { ...line, ...patch } : line)));
+  const removeOrderLine = (idx: number) => {
+    setOrderLines((prev) => {
+      const next = prev.filter((_, i) => i !== idx);
+      if (next.length === 0 || isOrderLineFilled(next[next.length - 1])) {
+        next.push(makeEmptyOrderLine());
+      }
+      return next;
+    });
   };
 
   const selectProductForLine = (idx: number, product: Product) => {
@@ -310,7 +332,7 @@ export function OnlineOrderView() {
       });
       if (created) {
         setLastOrder(created);
-        setOrderLines([]);
+        setOrderLines([makeEmptyOrderLine()]);
         setNotes('');
       }
     } finally {
@@ -486,16 +508,13 @@ export function OnlineOrderView() {
                         : `${catalogProducts.length} available`}
                     </span>
                   </div>
-                  <button
-                    type="button"
-                    onClick={addOrderLine}
-                    disabled={loadingCatalog || (!isSelfSelected && catalogProducts.length === 0)}
-                    className="text-xs font-medium text-teal-700 hover:text-teal-800 inline-flex items-center gap-1 self-start sm:self-auto disabled:opacity-50"
-                  >
-                    <Plus className="w-3.5 h-3.5" />
-                    Add Product
-                  </button>
                 </div>
+
+                {!loadingCatalog && !isSelfSelected && catalogProducts.length === 0 && (
+                  <p className="text-xs text-amber-800 bg-amber-50 border border-amber-200 rounded-lg px-3 py-2">
+                    This seller has no published products yet.
+                  </p>
+                )}
 
                 <div className="border border-slate-300 sm:border-slate-200 rounded sm:rounded-lg overflow-hidden">
                   {/* Mobile single-line receipt-style grid table */}
@@ -527,7 +546,7 @@ export function OnlineOrderView() {
                                 ? 'Loading products for this seller…'
                                 : catalogProducts.length === 0
                                 ? 'This seller has no published products yet.'
-                                : 'No products added yet. Tap "Add Product" to select from this seller.'}
+                                : 'Type to search and select products from this seller.'}
                             </td>
                           </tr>
                         ) : (
@@ -605,9 +624,7 @@ export function OnlineOrderView() {
                                 <td className="p-0 text-center align-middle">
                                   <button
                                     type="button"
-                                    onClick={() =>
-                                      setOrderLines((prev) => prev.filter((_, i) => i !== idx))
-                                    }
+                                    onClick={() => removeOrderLine(idx)}
                                     className="text-slate-400 hover:text-red-600 w-full h-full py-1.5 inline-flex items-center justify-center"
                                     title="Remove row"
                                     aria-label="Remove row"
@@ -653,7 +670,7 @@ export function OnlineOrderView() {
                                 ? 'Loading products for this seller…'
                                 : catalogProducts.length === 0
                                 ? 'This seller has no published products yet.'
-                                : 'No products added yet. Click "Add Product" to select from this seller.'}
+                                : 'Type to search and select products from this seller.'}
                             </td>
                           </tr>
                         ) : (
@@ -730,9 +747,7 @@ export function OnlineOrderView() {
                                 <td className="p-2 align-top text-center">
                                   <button
                                     type="button"
-                                    onClick={() =>
-                                      setOrderLines((prev) => prev.filter((_, i) => i !== idx))
-                                    }
+                                    onClick={() => removeOrderLine(idx)}
                                     className="text-slate-400 hover:text-red-600 p-1"
                                     title="Remove row"
                                   >
@@ -983,21 +998,43 @@ export function OnlineOrderView() {
                         {order.buyerAddress ? ` · ${order.buyerAddress}` : ''}
                       </p>
                     </div>
-                    <div className="flex items-center gap-3">
-                      <select
-                        value={order.status}
-                        disabled={order.status === 'delivered' || order.status === 'cancelled'}
-                        onChange={(e) =>
-                          updateOnlineOrderStatus(order.id, e.target.value as OnlineOrderStatus)
-                        }
-                        className="px-2.5 py-1.5 text-xs border border-slate-300 rounded-lg bg-white disabled:bg-slate-50"
-                      >
-                        <option value="pending">Pending</option>
-                        <option value="confirmed">Confirmed</option>
-                        <option value="dispatched">Dispatched</option>
-                        <option value="delivered">Delivered</option>
-                        <option value="cancelled">Cancelled</option>
-                      </select>
+                    <div className="flex items-center gap-2 flex-wrap">
+                      {order.status === 'pending' && (
+                        <>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              requestInvoiceFromOrder(order);
+                              onNavigate?.('sales');
+                            }}
+                            className="px-3 py-1.5 text-xs font-medium text-white bg-teal-700 rounded-lg hover:bg-teal-800 inline-flex items-center gap-1.5"
+                          >
+                            <CheckCircle2 className="w-3.5 h-3.5" />
+                            Accept
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => updateOnlineOrderStatus(order.id, 'cancelled')}
+                            className="px-3 py-1.5 text-xs font-medium text-red-700 bg-white border border-red-200 rounded-lg hover:bg-red-50 inline-flex items-center gap-1.5"
+                          >
+                            <X className="w-3.5 h-3.5" />
+                            Reject
+                          </button>
+                        </>
+                      )}
+                      {order.status === 'confirmed' && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            requestInvoiceFromOrder(order);
+                            onNavigate?.('sales');
+                          }}
+                          className="px-3 py-1.5 text-xs font-medium text-teal-800 bg-teal-50 border border-teal-200 rounded-lg hover:bg-teal-100 inline-flex items-center gap-1.5"
+                        >
+                          <ClipboardList className="w-3.5 h-3.5" />
+                          Create Invoice
+                        </button>
+                      )}
                       <span className="font-mono tabular-nums text-sm font-semibold text-slate-900">
                         {formatCurrency(order.totalAmount, currency)}
                       </span>

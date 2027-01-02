@@ -333,9 +333,12 @@ function WorkspaceShell() {
           >
             {section === 'dashboard' && <DashboardView onNavigate={navigate} />}
             {section === 'inventory' && <InventoryView />}
-            {section === 'online_orders' && <OnlineOrderView />}
-            {section === 'sales' && <DocumentsView mode="sales" />}
-            {section === 'purchases' && <DocumentsView mode="purchases" />}
+            {section === 'online_orders' && <OnlineOrderView onNavigate={navigate} />}
+            {section === 'sales' && <DocumentsView key="sales" mode="sales" />}
+            {section === 'purchase_orders' && (
+              <DocumentsView key="purchase_orders" mode="purchases" defaultFilter="purchase_order" />
+            )}
+            {section === 'purchases' && <DocumentsView key="purchases" mode="purchases" />}
             {section === 'customers' && <ContactsView mode="customer" />}
             {section === 'vendors' && <ContactsView mode="supplier" />}
             {section === 'contacts' && <ContactsView mode="all" />}

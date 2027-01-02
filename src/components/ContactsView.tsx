@@ -1,7 +1,8 @@
-import { Plus, Search, X } from 'lucide-react';
+import { Plus, Search, Trash2, X } from 'lucide-react';
 import { useEffect, useMemo, useState } from 'react';
 import { useLedger } from '../context/LedgerContext';
 import { formatCurrency, round2 } from '../lib/accountingEngine';
+import { normalizePhoneNumber } from '../lib/phoneUtils';
 import type { Contact } from '../types/accounting';
 
 interface ContactsViewProps {
@@ -9,13 +10,14 @@ interface ContactsViewProps {
 }
 
 export function ContactsView({ mode = 'all' }: ContactsViewProps) {
-  const { data, permissions, saveContact, pushToast } = useLedger();
+  const { data, permissions, saveContact, deleteContact, pushToast } = useLedger();
   const currency = data.settings.currency || 'PKR';
 
   const [filter, setFilter] = useState<'all' | 'customer' | 'supplier'>(mode);
   const [search, setSearch] = useState('');
   const [modalOpen, setModalOpen] = useState(false);
   const [editing, setEditing] = useState<Contact | null>(null);
+  const [deleteTarget, setDeleteTarget] = useState<Contact | null>(null);
 
   const [type, setType] = useState<Contact['type']>(mode === 'supplier' ? 'supplier' : 'customer');
   const [name, setName] = useState('');
@@ -24,6 +26,7 @@ export function ContactsView({ mode = 'all' }: ContactsViewProps) {
   const [phone, setPhone] = useState('');
   const [address, setAddress] = useState('');
   const [taxNumber, setTaxNumber] = useState('');
+  const [formError, setFormError] = useState<string | null>(null);
 
   useEffect(() => {
     setFilter(mode);
@@ -88,6 +91,7 @@ export function ContactsView({ mode = 'all' }: ContactsViewProps) {
     setPhone('');
     setAddress('');
     setTaxNumber('');
+    setFormError(null);
     setModalOpen(true);
   };
 
@@ -100,44 +104,61 @@ export function ContactsView({ mode = 'all' }: ContactsViewProps) {
     setPhone(c.phone || '');
     setAddress(c.address || '');
     setTaxNumber(c.taxNumber || '');
+    setFormError(null);
     setModalOpen(true);
   };
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
+    setFormError(null);
     const trimmedName = name.trim();
     const trimmedPhone = phone.trim();
+    const normalizedPhone = normalizePhoneNumber(trimmedPhone);
     const trimmedEmail = email.trim();
 
     if (!trimmedName) {
-      pushToast('warning', 'Business Name is required.');
+      const msg = 'Business Name is required.';
+      setFormError(msg);
+      pushToast('warning', msg);
       return;
     }
-    if (trimmedPhone && !/^0\d{10}$/.test(trimmedPhone)) {
-      pushToast('warning', 'Phone number must be 11 digits long and start with 0 (e.g. 03001234567).');
+    if (trimmedPhone && !/^0\d{10}$/.test(normalizedPhone)) {
+      const msg = 'Phone number must be 11 digits long and start with 0 (e.g. 03001234567).';
+      setFormError(msg);
+      pushToast('warning', msg);
       return;
     }
     if (trimmedEmail && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(trimmedEmail)) {
-      pushToast('warning', 'Please enter a valid email address.');
+      const msg = 'Please enter a valid email address.';
+      setFormError(msg);
+      pushToast('warning', msg);
       return;
     }
 
-    saveContact({
+    const result = saveContact({
       id: editing?.id,
       type: editing ? type : mode === 'all' ? type : mode,
       name: trimmedName,
       contactPerson: contactPerson.trim(),
       email: trimmedEmail,
-      phone: trimmedPhone,
+      phone: trimmedPhone ? normalizedPhone : '',
       address: address.trim(),
       taxNumber: taxNumber.trim(),
       openingBalance: editing?.openingBalance || 0,
       active: true,
     });
+    if (!result.ok) {
+      setFormError(result.error || 'Could not save contact.');
+      return;
+    }
     setModalOpen(false);
   };
 
   const canManage = isVendorMode ? permissions.canCreatePurchaseDocs : permissions.canCreateSalesDocs;
+  const canDelete = canManage && permissions.canDeleteRecords;
+  const deleteTargetDocCount = deleteTarget
+    ? data.documents.filter((d) => d.contactId === deleteTarget.id).length
+    : 0;
 
   return (
     <div className="space-y-6">
@@ -209,13 +230,26 @@ export function ContactsView({ mode = 'all' }: ContactsViewProps) {
                       <p className="text-xs text-slate-500 truncate">{contact.contactPerson}</p>
                     )}
                   </div>
-                  {canManage && (
-                    <button
-                      onClick={() => openEdit(contact)}
-                      className="text-xs font-medium text-teal-700 shrink-0"
-                    >
-                      Edit
-                    </button>
+                  {(canManage || canDelete) && (
+                    <div className="flex items-center gap-3 shrink-0">
+                      {canManage && (
+                        <button
+                          onClick={() => openEdit(contact)}
+                          className="text-xs font-medium text-teal-700"
+                        >
+                          Edit
+                        </button>
+                      )}
+                      {canDelete && (
+                        <button
+                          onClick={() => setDeleteTarget(contact)}
+                          className="text-xs font-medium text-red-700 inline-flex items-center gap-1"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                          Delete
+                        </button>
+                      )}
+                    </div>
                   )}
                 </div>
                 {contact.phone && (
@@ -288,13 +322,22 @@ export function ContactsView({ mode = 'all' }: ContactsViewProps) {
                         {payable > 0 ? formatCurrency(payable, currency) : '—'}
                       </td>
                     )}
-                    <td className="py-3 px-5 text-right whitespace-nowrap">
+                    <td className="py-3 px-5 text-right whitespace-nowrap space-x-3">
                       {canManage && (
                         <button
                           onClick={() => openEdit(contact)}
                           className="text-xs font-medium text-teal-700 hover:text-teal-800"
                         >
                           Edit
+                        </button>
+                      )}
+                      {canDelete && (
+                        <button
+                          onClick={() => setDeleteTarget(contact)}
+                          className="text-xs font-medium text-red-700 hover:text-red-800 inline-flex items-center gap-1"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                          Delete
                         </button>
                       )}
                     </td>
@@ -327,6 +370,11 @@ export function ContactsView({ mode = 'all' }: ContactsViewProps) {
                 <X className="w-5 h-5" />
               </button>
             </div>
+            {formError && (
+              <div className="px-3 py-2 rounded-lg bg-red-50 border border-red-200 text-xs text-red-800">
+                {formError}
+              </div>
+            )}
             {(mode === 'all' || editing) && (
               <div>
                 <label className="block text-xs font-medium text-slate-600 mb-1">Type</label>
@@ -362,7 +410,10 @@ export function ContactsView({ mode = 'all' }: ContactsViewProps) {
                   type="tel"
                   inputMode="numeric"
                   value={phone}
-                  onChange={(e) => setPhone(e.target.value)}
+                  onChange={(e) => {
+                    setPhone(e.target.value);
+                    if (formError) setFormError(null);
+                  }}
                   placeholder="03001234567"
                   className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg font-mono"
                 />
@@ -418,6 +469,54 @@ export function ContactsView({ mode = 'all' }: ContactsViewProps) {
               </button>
             </div>
           </form>
+        </div>
+      )}
+
+      {deleteTarget && (
+        <div className="fixed inset-0 z-50 bg-slate-900/40 flex items-center justify-center p-4">
+          <div className="bg-white border border-slate-200 rounded-xl w-full max-w-md p-6 space-y-4">
+            <div className="flex items-start justify-between gap-2">
+              <h2 className="text-base font-semibold text-slate-900">
+                Delete {deleteTarget.type === 'supplier' ? 'Vendor' : deleteTarget.type === 'both' ? 'Contact' : 'Customer'}
+              </h2>
+              <button
+                type="button"
+                onClick={() => setDeleteTarget(null)}
+                className="text-slate-400 hover:text-slate-700"
+                aria-label="Close"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+            <p className="text-sm text-slate-600">
+              Are you sure you want to delete <span className="font-semibold text-slate-900">{deleteTarget.name}</span>? This cannot be undone.
+            </p>
+            {deleteTargetDocCount > 0 && (
+              <p className="text-xs text-amber-800 bg-amber-50 border border-amber-200 rounded-lg px-3 py-2">
+                This record is linked to {deleteTargetDocCount} existing document{deleteTargetDocCount === 1 ? '' : 's'}. Existing invoices and bills will keep the saved name, but this contact will be removed from your directory.
+              </p>
+            )}
+            <div className="flex justify-end gap-2 pt-2">
+              <button
+                type="button"
+                onClick={() => setDeleteTarget(null)}
+                className="px-4 py-2 text-sm text-slate-700 border border-slate-300 rounded-lg hover:bg-slate-50"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  deleteContact(deleteTarget.id);
+                  setDeleteTarget(null);
+                }}
+                className="px-4 py-2 text-sm font-medium text-white bg-red-600 rounded-lg hover:bg-red-700 inline-flex items-center gap-1.5"
+              >
+                <Trash2 className="w-4 h-4" />
+                Delete
+              </button>
+            </div>
+          </div>
         </div>
       )}
     </div>

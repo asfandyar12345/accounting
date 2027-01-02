@@ -1,10 +1,9 @@
 import { ArrowRight, PackageX } from 'lucide-react';
-import { useMemo } from 'react';
-import { Bar, BarChart, CartesianGrid, ResponsiveContainer, Tooltip, XAxis, YAxis } from 'recharts';
+import { useEffect, useMemo, useState } from 'react';
+import { Bar, BarChart, CartesianGrid, Legend, ResponsiveContainer, Tooltip, XAxis, YAxis } from 'recharts';
 import { useLedger } from '../context/LedgerContext';
 import {
   computeBalanceSheet,
-  computeProfitAndLoss,
   docTypeLabel,
   formatCurrency,
   round2,
@@ -19,10 +18,20 @@ export function DashboardView({ onNavigate }: Props) {
   const { data } = useLedger();
   const currency = data.settings.currency || 'PKR';
 
-  const pnl = useMemo(
-    () => computeProfitAndLoss(data.accounts, data.journalEntries),
-    [data.accounts, data.journalEntries]
-  );
+  const [monthKey, setMonthKey] = useState(() => {
+    const now = new Date();
+    return `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}`;
+  });
+
+  useEffect(() => {
+    const checkMonth = () => {
+      const now = new Date();
+      const next = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}`;
+      setMonthKey((prev) => (prev === next ? prev : next));
+    };
+    const timer = window.setInterval(checkMonth, 60_000);
+    return () => window.clearInterval(timer);
+  }, []);
 
   const bs = useMemo(
     () => computeBalanceSheet(data.accounts, data.journalEntries),
@@ -53,22 +62,65 @@ export function DashboardView({ onNavigate }: Props) {
     return { cashPosition, receivables, payables, lowStock, inventoryValue };
   }, [bs.assets, data.documents, data.products]);
 
-  const chartData = useMemo(() => {
-    const byMonth = new Map<string, { month: string; sales: number; expenses: number }>();
-    for (const je of data.journalEntries) {
-      if (je.status === 'void') continue;
-      const monthKey = je.entryDate.slice(0, 7);
-      const bucket = byMonth.get(monthKey) || { month: monthKey, sales: 0, expenses: 0 };
-      for (const line of je.lines) {
-        const acc = data.accounts.find((a) => a.id === line.accountId);
-        if (!acc) continue;
-        if (acc.type === 'revenue') bucket.sales = round2(bucket.sales + line.credit - line.debit);
-        if (acc.type === 'expense') bucket.expenses = round2(bucket.expenses + line.debit - line.credit);
-      }
-      byMonth.set(monthKey, bucket);
+  const currentMonthMeta = useMemo(() => {
+    const [yearStr, monthStr] = monthKey.split('-');
+    const year = Number(yearStr);
+    const monthIndex = Number(monthStr) - 1;
+    const refDate = new Date(year, monthIndex, 1);
+    const daysInMonth = new Date(year, monthIndex + 1, 0).getDate();
+    const label = refDate.toLocaleString('en-US', { month: 'long', year: 'numeric' });
+    return { prefix: monthKey, daysInMonth, label };
+  }, [monthKey]);
+
+  const { chartData, monthlyTotals } = useMemo(() => {
+    const { prefix, daysInMonth } = currentMonthMeta;
+    const totalDays = daysInMonth;
+    const buckets: Array<{ day: string; date: string; sales: number; purchases: number }> = [];
+    for (let d = 1; d <= totalDays; d++) {
+      const dayStr = String(d).padStart(2, '0');
+      buckets.push({
+        day: dayStr,
+        date: `${prefix}-${dayStr}`,
+        sales: 0,
+        purchases: 0,
+      });
     }
-    return [...byMonth.values()].sort((a, b) => a.month.localeCompare(b.month));
-  }, [data.journalEntries, data.accounts]);
+    let hasActivity = false;
+    let sales = 0;
+    let purchases = 0;
+    let invoiceCount = 0;
+    let billCount = 0;
+    for (const doc of data.documents) {
+      if (doc.status === 'void' || doc.status === 'draft') continue;
+      if (!doc.issueDate.startsWith(prefix)) continue;
+      const dayNum = Number(doc.issueDate.slice(8, 10));
+      if (!Number.isFinite(dayNum) || dayNum < 1 || dayNum > totalDays) continue;
+      const bucket = buckets[dayNum - 1];
+      if (doc.docType === 'invoice') {
+        bucket.sales = round2(bucket.sales + doc.totalAmount);
+        sales = round2(sales + doc.totalAmount);
+        invoiceCount += 1;
+        hasActivity = true;
+      } else if (doc.docType === 'sales_return') {
+        bucket.sales = round2(Math.max(0, bucket.sales - doc.totalAmount));
+        sales = round2(Math.max(0, sales - doc.totalAmount));
+        hasActivity = true;
+      } else if (doc.docType === 'bill') {
+        bucket.purchases = round2(bucket.purchases + doc.totalAmount);
+        purchases = round2(purchases + doc.totalAmount);
+        billCount += 1;
+        hasActivity = true;
+      } else if (doc.docType === 'purchase_return') {
+        bucket.purchases = round2(Math.max(0, bucket.purchases - doc.totalAmount));
+        purchases = round2(Math.max(0, purchases - doc.totalAmount));
+        hasActivity = true;
+      }
+    }
+    return {
+      chartData: { buckets, hasActivity },
+      monthlyTotals: { sales, purchases, invoiceCount, billCount },
+    };
+  }, [data.documents, currentMonthMeta]);
 
   const recentDocs = useMemo(
     () =>
@@ -97,21 +149,23 @@ export function DashboardView({ onNavigate }: Props) {
       {/* Primary KPI Strip */}
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 bg-white border border-slate-200 rounded-xl divide-y sm:divide-y-0 sm:divide-x divide-slate-200 overflow-hidden">
         <div className="p-5">
-          <p className="text-xs font-medium text-slate-500">Net Sales</p>
+          <p className="text-xs font-medium text-slate-500">Monthly Sales</p>
           <p className="mt-2 font-mono tabular-nums text-xl font-semibold text-slate-900">
-            {formatCurrency(pnl.totalRevenue, currency)}
+            {formatCurrency(monthlyTotals.sales, currency)}
           </p>
           <p className="mt-1 text-xs text-slate-500">
-            Gross profit {formatCurrency(pnl.grossProfit, currency)}
+            {currentMonthMeta.label} · {monthlyTotals.invoiceCount}{' '}
+            {monthlyTotals.invoiceCount === 1 ? 'invoice' : 'invoices'}
           </p>
         </div>
         <div className="p-5">
-          <p className="text-xs font-medium text-slate-500">Total Expenses</p>
+          <p className="text-xs font-medium text-slate-500">Monthly Purchase</p>
           <p className="mt-2 font-mono tabular-nums text-xl font-semibold text-slate-900">
-            {formatCurrency(pnl.totalCogs + pnl.totalExpenses, currency)}
+            {formatCurrency(monthlyTotals.purchases, currency)}
           </p>
           <p className="mt-1 text-xs text-slate-500">
-            Net income {formatCurrency(pnl.netIncome, currency)}
+            {currentMonthMeta.label} · {monthlyTotals.billCount}{' '}
+            {monthlyTotals.billCount === 1 ? 'bill' : 'bills'}
           </p>
         </div>
         <div className="p-5">
@@ -144,8 +198,8 @@ export function DashboardView({ onNavigate }: Props) {
         <div className="lg:col-span-8 bg-white border border-slate-200 rounded-xl p-4 sm:p-6 flex flex-col min-w-0">
           <div className="flex flex-wrap items-center justify-between gap-2 sm:gap-4">
             <div>
-              <h2 className="text-base font-semibold text-slate-900">Sales vs. Expenses</h2>
-              <p className="text-xs text-slate-500 mt-0.5">Derived from posted double-entry journals</p>
+              <h2 className="text-base font-semibold text-slate-900">Sales vs. Purchases</h2>
+              <p className="text-xs text-slate-500 mt-0.5">Daily totals for {currentMonthMeta.label}</p>
             </div>
             <button
               onClick={() => onNavigate('reports')}
@@ -157,17 +211,30 @@ export function DashboardView({ onNavigate }: Props) {
           </div>
 
           <div className="mt-6 h-64 w-full">
-            {chartData.length === 0 ? (
-              <div className="h-full flex flex-col items-center justify-center text-sm text-slate-500 border border-dashed border-slate-200 rounded-lg">
-                Post invoices or bills to visualize monthly cash performance.
+            {!chartData.hasActivity ? (
+              <div className="h-full flex flex-col items-center justify-center text-sm text-slate-500 border border-dashed border-slate-200 rounded-lg px-4 text-center">
+                Post sales invoices or supplier bills in {currentMonthMeta.label} to view daily totals.
               </div>
             ) : (
               <ResponsiveContainer width="100%" height="100%">
-                <BarChart data={chartData} barGap={6}>
+                <BarChart data={chartData.buckets} barGap={1} barCategoryGap="18%" margin={{ top: 4, right: 4, left: 0, bottom: 0 }}>
                   <CartesianGrid strokeDasharray="3 3" stroke="#e2e8f0" vertical={false} />
-                  <XAxis dataKey="month" tick={{ fontSize: 12, fill: '#64748b' }} axisLine={false} tickLine={false} />
-                  <YAxis tick={{ fontSize: 12, fill: '#64748b' }} axisLine={false} tickLine={false} />
+                  <XAxis
+                    dataKey="day"
+                    tick={{ fontSize: 10, fill: '#64748b' }}
+                    axisLine={false}
+                    tickLine={false}
+                    interval="preserveStartEnd"
+                    minTickGap={6}
+                  />
+                  <YAxis
+                    tick={{ fontSize: 11, fill: '#64748b' }}
+                    axisLine={false}
+                    tickLine={false}
+                    width={52}
+                  />
                   <Tooltip
+                    labelFormatter={(_, payload) => payload?.[0]?.payload?.date || ''}
                     formatter={(val) => formatCurrency(Number(val || 0), currency)}
                     contentStyle={{
                       backgroundColor: '#ffffff',
@@ -176,8 +243,9 @@ export function DashboardView({ onNavigate }: Props) {
                       fontSize: '12px',
                     }}
                   />
-                  <Bar dataKey="sales" name="Sales" fill="#0f766e" radius={[4, 4, 0, 0]} />
-                  <Bar dataKey="expenses" name="Expenses & COGS" fill="#94a3b8" radius={[4, 4, 0, 0]} />
+                  <Legend wrapperStyle={{ fontSize: '12px', paddingTop: '8px' }} />
+                  <Bar dataKey="sales" name="Sales" fill="#0f766e" radius={[3, 3, 0, 0]} maxBarSize={14} />
+                  <Bar dataKey="purchases" name="Purchases" fill="#94a3b8" radius={[3, 3, 0, 0]} maxBarSize={14} />
                 </BarChart>
               </ResponsiveContainer>
             )}

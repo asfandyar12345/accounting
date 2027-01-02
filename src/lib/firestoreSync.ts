@@ -15,6 +15,7 @@ import {
   where,
 } from 'firebase/firestore';
 import { auth, BOOTSTRAPPED_ADMIN_EMAIL, db, handleFirestoreError, OperationType } from './firebase';
+import { DUPLICATE_ACCOUNT_PHONE_ERROR, normalizePhoneNumber } from './phoneUtils';
 import type {
   AdminUserRecord,
   BusinessProfile,
@@ -281,6 +282,8 @@ export async function flushOutboxQueue(
             ? 'QT'
             : docType === 'bill'
             ? 'BILL'
+            : docType === 'purchase_order'
+            ? 'PO'
             : docType === 'sales_return'
             ? 'SRN'
             : docType === 'purchase_return'
@@ -407,7 +410,54 @@ export async function fetchBusinessProfile(uid: string): Promise<BusinessProfile
   }
 }
 
-export async function saveBusinessProfileRemote(profile: BusinessProfile): Promise<void> {
+export async function claimPhoneIndex(
+  uid: string,
+  nextPhoneRaw?: string,
+  prevPhoneRaw?: string
+): Promise<void> {
+  const nextPhone = normalizePhoneNumber(nextPhoneRaw);
+  const prevPhone = normalizePhoneNumber(prevPhoneRaw);
+
+  if (nextPhone) {
+    const claimRef = doc(db, 'phoneIndex', nextPhone);
+    const existing = await getDoc(claimRef);
+    if (existing.exists()) {
+      const ownerUid = String(existing.data()?.ownerUid || '');
+      if (ownerUid && ownerUid !== uid) {
+        throw new Error(DUPLICATE_ACCOUNT_PHONE_ERROR);
+      }
+    } else {
+      try {
+        await setDoc(claimRef, {
+          ownerUid: uid,
+          updatedAt: serverTimestamp(),
+        });
+      } catch (err) {
+        // Re-check in case another user claimed this exact phone concurrently
+        const recheck = await getDoc(claimRef).catch(() => null);
+        if (recheck?.exists() && String(recheck.data()?.ownerUid || '') !== uid) {
+          throw new Error(DUPLICATE_ACCOUNT_PHONE_ERROR);
+        }
+        throw err;
+      }
+    }
+  }
+
+  if (prevPhone && prevPhone !== nextPhone) {
+    const prevRef = doc(db, 'phoneIndex', prevPhone);
+    const prevSnap = await getDoc(prevRef).catch(() => null);
+    if (prevSnap?.exists() && String(prevSnap.data()?.ownerUid || '') === uid) {
+      await deleteDoc(prevRef).catch(() => {});
+    }
+  }
+}
+
+export async function saveBusinessProfileRemote(
+  profile: BusinessProfile,
+  prevPhoneRaw?: string
+): Promise<void> {
+  // Enforce global phone uniqueness BEFORE writing any profile or wholesaler document
+  await claimPhoneIndex(profile.uid, profile.phone, prevPhoneRaw);
   await ensureTenantDocument(profile.uid, profile.businessName);
   const profileRef = doc(db, 'businessProfiles', profile.uid);
   const wholesalerRef = doc(db, 'wholesalers', profile.uid);

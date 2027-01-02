@@ -1,9 +1,11 @@
 import { ShieldCheck } from 'lucide-react';
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { useLedger } from '../context/LedgerContext';
 
 export function SettingsView() {
   const {
+    mode,
+    user,
     permissions,
     data,
     isPlatformAdmin,
@@ -11,6 +13,7 @@ export function SettingsView() {
     updateSettings,
     saveBusinessProfile,
   } = useLedger();
+  const isCloudEmailLocked = mode === 'cloud' && Boolean(user?.email);
 
   const [businessName, setBusinessName] = useState(
     data.businessProfile?.businessName || data.settings.businessName
@@ -22,25 +25,28 @@ export function SettingsView() {
     data.businessProfile?.phone || data.settings.phone || ''
   );
   const [email, setEmail] = useState(
-    data.businessProfile?.email || data.settings.email || ''
+    (isCloudEmailLocked ? user?.email : data.businessProfile?.email || data.settings.email) || ''
   );
   const [isOnlineWholesaler, setIsOnlineWholesaler] = useState(
     Boolean(data.businessProfile?.isOnlineWholesaler)
   );
   const [savingProfile, setSavingProfile] = useState(false);
+  const [profileError, setProfileError] = useState<string | null>(null);
 
   const [currency, setCurrency] = useState(data.settings.currency || 'PKR');
   const [invoicePrefix, setInvoicePrefix] = useState(data.settings.invoicePrefix);
   const [quotePrefix, setQuotePrefix] = useState(data.settings.quotePrefix);
   const [billPrefix, setBillPrefix] = useState(data.settings.billPrefix);
 
+  useEffect(() => {
+    if (isCloudEmailLocked && user?.email) {
+      setEmail(user.email);
+    }
+  }, [isCloudEmailLocked, user?.email]);
+
   const handleSaveOrg = (e: React.FormEvent) => {
     e.preventDefault();
     updateSettings({
-      businessName,
-      address,
-      phone,
-      email,
       currency: currency.toUpperCase(),
       defaultTaxInclusive: false,
       invoicePrefix: invoicePrefix.toUpperCase(),
@@ -51,16 +57,20 @@ export function SettingsView() {
 
   const handleSaveRegistration = async (e: React.FormEvent) => {
     e.preventDefault();
+    setProfileError(null);
     setSavingProfile(true);
     try {
-      await saveBusinessProfile({
+      const result = await saveBusinessProfile({
         businessName,
-        email,
+        email: isCloudEmailLocked && user?.email ? user.email : email,
         phone,
         address,
         isOnlineWholesaler,
         isLicensedPharmacist: true,
       });
+      if (!result.ok) {
+        setProfileError(result.error || 'Could not save business profile.');
+      }
     } finally {
       setSavingProfile(false);
     }
@@ -84,6 +94,11 @@ export function SettingsView() {
           <h2 className="text-base font-semibold text-slate-900">
             Business & Wholesaler Profile
           </h2>
+          {profileError && (
+            <div className="px-3 py-2.5 rounded-lg bg-red-50 border border-red-200 text-xs text-red-800">
+              {profileError}
+            </div>
+          )}
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
             <div className="sm:col-span-2">
               <label className="block text-xs font-medium text-slate-600 mb-1">Business Name</label>
@@ -99,10 +114,19 @@ export function SettingsView() {
               <input
                 type="email"
                 required
+                readOnly={isCloudEmailLocked}
+                disabled={isCloudEmailLocked}
                 value={email}
-                onChange={(e) => setEmail(e.target.value)}
-                className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg"
+                onChange={(e) => {
+                  if (!isCloudEmailLocked) setEmail(e.target.value);
+                }}
+                className={`w-full px-3 py-2 text-sm border border-slate-300 rounded-lg ${
+                  isCloudEmailLocked ? 'bg-slate-100 text-slate-600 cursor-not-allowed' : ''
+                }`}
               />
+              {isCloudEmailLocked && (
+                <p className="mt-1 text-[11px] text-slate-500">Locked to your login email.</p>
+              )}
             </div>
             <div>
               <label className="block text-xs font-medium text-slate-600 mb-1">
@@ -112,7 +136,10 @@ export function SettingsView() {
                 type="tel"
                 required={isOnlineWholesaler}
                 value={phone}
-                onChange={(e) => setPhone(e.target.value)}
+                onChange={(e) => {
+                  setPhone(e.target.value);
+                  if (profileError) setProfileError(null);
+                }}
                 className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg font-mono"
               />
             </div>

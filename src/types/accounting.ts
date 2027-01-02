@@ -2,7 +2,13 @@ export type UserRole = 'Admin' | 'Accountant' | 'Salesperson' | 'Viewer';
 
 export type AccountType = 'asset' | 'liability' | 'equity' | 'revenue' | 'expense';
 
-export type DocType = 'quotation' | 'invoice' | 'bill' | 'sales_return' | 'purchase_return';
+export type DocType =
+  | 'quotation'
+  | 'invoice'
+  | 'bill'
+  | 'purchase_order'
+  | 'sales_return'
+  | 'purchase_return';
 
 export type DocStatus = 'draft' | 'sent' | 'partial' | 'paid' | 'void' | 'converted';
 
@@ -455,6 +461,7 @@ export type AppSection =
   | 'inventory'
   | 'online_orders'
   | 'sales'
+  | 'purchase_orders'
   | 'purchases'
   | 'customers'
   | 'vendors'
