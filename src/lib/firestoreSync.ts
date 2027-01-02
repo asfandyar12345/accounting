@@ -16,6 +16,7 @@ import {
 } from 'firebase/firestore';
 import { auth, BOOTSTRAPPED_ADMIN_EMAIL, db, handleFirestoreError, OperationType } from './firebase';
 import type {
+  AdminUserRecord,
   BusinessProfile,
   OnlineOrder,
   OnlineOrderStatus,
@@ -594,6 +595,119 @@ export async function updateWholesalerApprovalRemote(
   } catch (err) {
     handleFirestoreError(err, OperationType.UPDATE, path);
   }
+}
+
+export async function fetchAllUsersForAdmin(): Promise<AdminUserRecord[]> {
+  try {
+    const [membersSnap, profilesSnap, wholesalersSnap] = await Promise.all([
+      getDocs(query(collection(db, 'members'), limit(300))),
+      getDocs(query(collection(db, 'businessProfiles'), limit(300))),
+      getDocs(query(collection(db, 'wholesalers'), limit(300))),
+    ]);
+
+    const memberMap = new Map<string, Record<string, unknown>>();
+    membersSnap.docs.forEach((d) => memberMap.set(d.id, d.data() as Record<string, unknown>));
+
+    const profileMap = new Map<string, Record<string, unknown>>();
+    profilesSnap.docs.forEach((d) => profileMap.set(d.id, d.data() as Record<string, unknown>));
+
+    const wholesalerMap = new Map<string, Wholesaler>();
+    wholesalersSnap.docs.forEach((d) =>
+      wholesalerMap.set(d.id, mapWholesalerDoc(d.id, d.data() as Record<string, unknown>))
+    );
+
+    const allUids = new Set<string>([
+      ...memberMap.keys(),
+      ...profileMap.keys(),
+      ...wholesalerMap.keys(),
+    ]);
+
+    const records: AdminUserRecord[] = [];
+    for (const uid of allUids) {
+      const m = memberMap.get(uid);
+      const p = profileMap.get(uid);
+      const w = wholesalerMap.get(uid);
+      const isOnlineWholesaler = Boolean(p?.isOnlineWholesaler || w);
+      const displayName = String(m?.displayName || p?.businessName || w?.businessName || 'Unnamed User');
+      const businessName = String(p?.businessName || w?.businessName || displayName);
+      const email = String(p?.email || m?.email || '');
+      const phone = String(p?.phone || w?.phone || '');
+      const address = String(p?.address || w?.address || '');
+      const accountActive = m ? m.active !== false : true;
+      const approvalStatus: WholesalerApprovalStatus | 'not_requested' = isOnlineWholesaler
+        ? w?.approvalStatus || (w?.active ? 'approved' : 'pending')
+        : 'not_requested';
+      const updatedAtRaw = w?.updatedAt || p?.updatedAt || m?.updatedAt;
+
+      records.push({
+        uid,
+        email,
+        displayName,
+        businessName,
+        phone,
+        address,
+        isOnlineWholesaler,
+        accountActive,
+        approvalStatus,
+        wholesalerActive: Boolean(w?.active),
+        updatedAt: normalizeTimestampField(updatedAtRaw),
+      });
+    }
+
+    return records.sort((a, b) => {
+      if (a.approvalStatus === 'pending' && b.approvalStatus !== 'pending') return -1;
+      if (b.approvalStatus === 'pending' && a.approvalStatus !== 'pending') return 1;
+      if (!a.accountActive && b.accountActive) return -1;
+      if (!b.accountActive && a.accountActive) return 1;
+      return b.updatedAt.localeCompare(a.updatedAt);
+    });
+  } catch (err) {
+    handleFirestoreError(err, OperationType.LIST, 'members');
+  }
+}
+
+export async function setUserAccountActiveRemote(
+  targetUid: string,
+  active: boolean
+): Promise<void> {
+  const path = `members/${targetUid}`;
+  try {
+    await updateDoc(doc(db, 'members', targetUid), {
+      active,
+      updatedAt: serverTimestamp(),
+    });
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, path);
+  }
+}
+
+export async function fetchUserProductsForAdmin(ownerUid: string): Promise<Product[]> {
+  const path = `tenants/${ownerUid}/products`;
+  try {
+    const snap = await getDocs(query(tenantCollectionRef(ownerUid, 'products'), limit(300)));
+    return snap.docs
+      .map((d) => normalizeDoc<Product>(d.data() as Record<string, unknown>, d.id))
+      .sort((a, b) => a.name.localeCompare(b.name));
+  } catch (err) {
+    handleFirestoreError(err, OperationType.LIST, path);
+  }
+}
+
+export function subscribeToMemberStatus(
+  uid: string,
+  onStatusChange: (active: boolean) => void
+): () => void {
+  return onSnapshot(
+    doc(db, 'members', uid),
+    (snap) => {
+      if (!snap.exists()) return;
+      const data = snap.data() as Record<string, unknown>;
+      onStatusChange(data.active !== false);
+    },
+    (err) => {
+      console.warn('Member status listener error:', err);
+    }
+  );
 }
 
 export async function syncWholesalerCatalogItem(

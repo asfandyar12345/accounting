@@ -358,8 +358,8 @@ service cloud.firestore {
     // Strictly Owner-Isolated Account Profile & Onboarding PII
     // ------------------------------------------------------------------
     match /members/{memberId} {
-      allow get: if isValidId(memberId) && isOwner(memberId);
-      allow list: if false;
+      allow get: if isValidId(memberId) && (isOwner(memberId) || isPlatformAdmin());
+      allow list: if isPlatformAdmin();
       allow create: if isValidId(memberId)
         && isOwner(memberId)
         && isValidMember(incoming())
@@ -369,17 +369,25 @@ service cloud.firestore {
         && incoming().active == true
         && incoming().updatedAt == request.time;
       allow update: if isValidId(memberId)
-        && isOwner(memberId)
         && isValidMember(incoming())
         && incoming().uid == existing().uid
         && incoming().updatedAt == request.time
-        && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'updatedAt']);
+        && (
+          (
+            isOwner(memberId)
+            && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'updatedAt'])
+          )
+          || (
+            isPlatformAdmin()
+            && incoming().diff(existing()).affectedKeys().hasOnly(['active', 'updatedAt'])
+          )
+        );
       allow delete: if false;
     }
 
     match /businessProfiles/{uid} {
-      allow get: if isValidId(uid) && isOwner(uid);
-      allow list: if false;
+      allow get: if isValidId(uid) && (isOwner(uid) || isPlatformAdmin());
+      allow list: if isPlatformAdmin();
       allow create: if isValidId(uid)
         && isOwner(uid)
         && isValidBusinessProfile(incoming())
@@ -486,8 +494,8 @@ service cloud.firestore {
       }
 
       match /products/{productId} {
-        allow get: if isValidId(ownerUid) && isValidId(productId) && isOwner(ownerUid);
-        allow list: if isOwner(ownerUid);
+        allow get: if isValidId(ownerUid) && isValidId(productId) && (isOwner(ownerUid) || isPlatformAdmin());
+        allow list: if isOwner(ownerUid) || isPlatformAdmin();
         allow create: if isValidId(ownerUid)
           && isValidId(productId)
           && isTenantOwnerGate(ownerUid)

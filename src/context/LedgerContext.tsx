@@ -17,22 +17,25 @@ import {
   db,
   signInWithGooglePopup,
   signOutAccount,
-  testFirestoreConnection,
 } from '../lib/firebase';
 import {
   createOnlineOrderRemote,
   ensureTenantDocument,
   ensureWholesalerDocument,
+  fetchAllUsersForAdmin,
   fetchAllWholesalersForAdmin,
   fetchBusinessProfile,
   fetchMyWholesalerStatus,
   fetchOnlineOrdersForUser,
+  fetchUserProductsForAdmin,
   fetchWholesalerCatalog,
   fetchWholesalersDirectory,
   flushOutboxQueue,
   pullWorkspaceFromFirestore,
   saveBusinessProfileRemote,
+  setUserAccountActiveRemote,
   subscribeToDocumentsForUser,
+  subscribeToMemberStatus,
   subscribeToOnlineOrdersForUser,
   syncWholesalerCatalogItem,
   updateOnlineOrderStatusRemote,
@@ -54,6 +57,7 @@ import { buildEmptyWorkspace, buildSampleWorkspace } from '../lib/seedData';
 import {
   ROLE_PERMISSIONS,
   type Account,
+  type AdminUserRecord,
   type AppNotification,
   type AppSection,
   type AuditLog,
@@ -95,6 +99,8 @@ interface ToastMessage {
 interface LedgerContextValue {
   mode: WorkspaceMode;
   authReady: boolean;
+  profileChecked: boolean;
+  accountSuspended: boolean;
   user: User | null;
   actorUid: string;
   role: UserRole;
@@ -140,9 +146,13 @@ interface LedgerContextValue {
   isPlatformAdmin: boolean;
   myWholesalerStatus: Wholesaler | null;
   approvalRequests: Wholesaler[];
+  adminUsers: AdminUserRecord[];
   refreshWholesalers: () => Promise<void>;
   refreshApprovalRequests: () => Promise<void>;
+  refreshAdminUsers: () => Promise<void>;
   reviewWholesalerRegistration: (wholesalerUid: string, status: WholesalerApprovalStatus) => Promise<boolean>;
+  setUserAccountActive: (targetUid: string, active: boolean) => Promise<boolean>;
+  loadUserProductsForAdmin: (ownerUid: string) => Promise<Product[]>;
   loadSellerCatalog: (sellerUid: string) => Promise<WholesalerCatalogItem[]>;
   submitOnlineOrder: (input: {
     wholesaler: Wholesaler;
@@ -268,6 +278,8 @@ function overlayPendingMutations(
 export function LedgerProvider({ children }: { children: React.ReactNode }) {
   const [mode, setMode] = useState<WorkspaceMode>('unselected');
   const [authReady, setAuthReady] = useState(false);
+  const [profileChecked, setProfileChecked] = useState(false);
+  const [accountSuspended, setAccountSuspended] = useState(false);
   const [user, setUser] = useState<User | null>(null);
   const [cloudRole, setCloudRole] = useState<UserRole>('Admin');
   const [sandboxRole, setSandboxRoleState] = useState<UserRole>('Admin');
@@ -288,6 +300,7 @@ export function LedgerProvider({ children }: { children: React.ReactNode }) {
   } | null>(null);
   const [myWholesalerStatus, setMyWholesalerStatus] = useState<Wholesaler | null>(null);
   const [approvalRequests, setApprovalRequests] = useState<Wholesaler[]>([]);
+  const [adminUsers, setAdminUsers] = useState<AdminUserRecord[]>([]);
 
   const isOnline = networkOnline && !simulatedOffline;
   const role: UserRole = mode === 'cloud' ? cloudRole : sandboxRole;
@@ -373,10 +386,7 @@ export function LedgerProvider({ children }: { children: React.ReactNode }) {
     setOnlineOrderTabRequest({ tab, seq: Date.now() });
   }, []);
 
-  // Check Firestore reachability on mount (never loads another user's local cache)
-  useEffect(() => {
-    testFirestoreConnection();
-  }, []);
+  // Pre-auth ping removed to speed up initial startup
 
   // Network listeners
   useEffect(() => {
@@ -415,14 +425,17 @@ export function LedgerProvider({ children }: { children: React.ReactNode }) {
     }
   }, [notifications, storageScope]);
 
-  // Auth gate & strict per-user tenant workspace bootstrap
+  // Auth gate & fast parallel per-user tenant bootstrap (prevents onboarding flash on new devices)
   useEffect(() => {
     const unsub = onAuthStateChanged(auth, async (fbUser) => {
       if (!fbUser) {
         setUser(null);
         setMyWholesalerStatus(null);
         setApprovalRequests([]);
+        setAdminUsers([]);
         setNotifications([]);
+        setAccountSuspended(false);
+        setProfileChecked(true);
         seenLocalOrderIdsRef.current.clear();
         seenLocalOrderStatusesRef.current.clear();
         seenLocalDocIdsRef.current.clear();
@@ -430,8 +443,16 @@ export function LedgerProvider({ children }: { children: React.ReactNode }) {
         return;
       }
 
-      // Immediately wipe any previous user's in-memory state before loading this user's tenant
+      const isAdminAccount = Boolean(
+        fbUser.emailVerified &&
+          fbUser.email?.toLowerCase() === BOOTSTRAPPED_ADMIN_EMAIL.toLowerCase()
+      );
+
+      // Immediately wipe previous user's state & hold authReady until profile check resolves
       hydratedScopeRef.current = null;
+      setProfileChecked(false);
+      setAuthReady(false);
+      setAccountSuspended(false);
       const emptyForUser = buildEmptyWorkspace(fbUser.uid);
       setData(emptyForUser);
       setOutbox([]);
@@ -440,6 +461,7 @@ export function LedgerProvider({ children }: { children: React.ReactNode }) {
       setLastSyncedAt(null);
       setMyWholesalerStatus(null);
       setApprovalRequests([]);
+      setAdminUsers([]);
       seenLocalOrderIdsRef.current.clear();
       seenLocalOrderStatusesRef.current.clear();
       seenLocalDocIdsRef.current.clear();
@@ -448,79 +470,153 @@ export function LedgerProvider({ children }: { children: React.ReactNode }) {
       setMode('cloud');
 
       try {
-        // Load ONLY this user's scoped local IndexedDB cache first
-        const [localSnap, localOutbox, localConflicts, localNotifications] = await Promise.all([
+        // Single fast parallel batch: local cache + member status + business profile + tenant existence
+        const mRef = doc(db, 'members', fbUser.uid);
+        const tRef = doc(db, 'tenants', fbUser.uid);
+        const [
+          localSnap,
+          localOutbox,
+          localConflicts,
+          localNotifications,
+          mSnap,
+          profile,
+          tSnap,
+        ] = await Promise.all([
           loadLocalSnapshot(fbUser.uid),
           loadOutbox(fbUser.uid),
           loadConflicts(fbUser.uid),
           loadNotifications(fbUser.uid),
+          getDoc(mRef).catch(() => null),
+          fetchBusinessProfile(fbUser.uid).catch(() => null),
+          getDoc(tRef).catch(() => null),
         ]);
+
+        if (auth.currentUser?.uid !== fbUser.uid) return;
+
         const baseFallback = localSnap || emptyForUser;
-        if (localSnap) setData(localSnap);
+        const mData = mSnap?.exists() ? (mSnap.data() as Record<string, unknown>) : null;
+        const tData = tSnap?.exists() ? (tSnap.data() as Record<string, unknown>) : null;
+        const isSuspended = Boolean(mData && mData.active === false && !isAdminAccount);
+
+        // Determine business profile without ever flashing onboarding for existing/old app users
+        let resolvedProfile: BusinessProfile | undefined =
+          profile || localSnap?.businessProfile || undefined;
+        if (!resolvedProfile && (mData || tData)) {
+          const nowIso = new Date().toISOString();
+          resolvedProfile = {
+            uid: fbUser.uid,
+            businessName: String(
+              tData?.businessName ||
+                mData?.displayName ||
+                baseFallback.settings.businessName ||
+                fbUser.displayName ||
+                'My Business'
+            ),
+            email: String(mData?.email || fbUser.email || ''),
+            phone: baseFallback.settings.phone || '',
+            address: baseFallback.settings.address || '-',
+            isOnlineWholesaler: false,
+            isLicensedPharmacist: true,
+            agreedMedicalOnlyAt: nowIso,
+            updatedAt: nowIso,
+          };
+        }
+
+        hydratedScopeRef.current = fbUser.uid;
         setOutbox(localOutbox);
         setConflicts(localConflicts);
         setNotifications(localNotifications);
-
-        // Ensure owner's private member profile and tenant root document exist
-        const mRef = doc(db, 'members', fbUser.uid);
-        const mSnap = await getDoc(mRef);
-        if (!mSnap.exists() && fbUser.emailVerified && fbUser.email) {
-          await setDoc(mRef, {
-            uid: fbUser.uid,
-            email: fbUser.email,
-            displayName: fbUser.displayName || fbUser.email.split('@')[0],
-            role: 'Admin',
-            active: true,
-            updatedAt: serverTimestamp(),
-          });
-        }
-
-        const profile = await fetchBusinessProfile(fbUser.uid).catch(() => null);
-        await ensureTenantDocument(
-          fbUser.uid,
-          profile?.businessName || baseFallback.settings.businessName || fbUser.displayName || 'My Business'
-        );
-        if (profile?.isOnlineWholesaler) {
-          await ensureWholesalerDocument(profile).catch(() => {});
-        }
-
-        const isAdminAccount = Boolean(
-          fbUser.emailVerified &&
-            fbUser.email?.toLowerCase() === BOOTSTRAPPED_ADMIN_EMAIL.toLowerCase()
-        );
-
-        const [pulled, wholesalers, onlineOrders, ownWholesaler, pendingApprovals] = await Promise.all([
-          pullWorkspaceFromFirestore(fbUser.uid, baseFallback),
-          fetchWholesalersDirectory().catch(() => [] as Wholesaler[]),
-          fetchOnlineOrdersForUser(fbUser.uid).catch(() => [] as OnlineOrder[]),
-          fetchMyWholesalerStatus(fbUser.uid).catch(() => null),
-          isAdminAccount
-            ? fetchAllWholesalersForAdmin().catch(() => [] as Wholesaler[])
-            : Promise.resolve([] as Wholesaler[]),
-        ]);
-
-        // Confirm user hasn't switched accounts mid-flight
-        if (auth.currentUser?.uid !== fbUser.uid) return;
-
-        hydratedScopeRef.current = fbUser.uid;
-        setMyWholesalerStatus(ownWholesaler);
-        setApprovalRequests(pendingApprovals);
+        setAccountSuspended(isSuspended);
         setData({
-          ...overlayPendingMutations(pulled, localOutbox),
-          businessProfile: profile || undefined,
-          wholesalers,
-          onlineOrders,
+          ...baseFallback,
+          businessProfile: resolvedProfile,
         });
-        setLastSyncedAt(new Date().toISOString());
+        setProfileChecked(true);
+        setAuthReady(true);
+
+        // Run remaining setup & full cloud sync in the background so UI opens instantly
+        void (async () => {
+          try {
+            if (!mSnap?.exists() && fbUser.emailVerified && fbUser.email) {
+              await setDoc(mRef, {
+                uid: fbUser.uid,
+                email: fbUser.email,
+                displayName: fbUser.displayName || fbUser.email.split('@')[0],
+                role: 'Admin',
+                active: true,
+                updatedAt: serverTimestamp(),
+              }).catch(() => {});
+            }
+
+            await ensureTenantDocument(
+              fbUser.uid,
+              resolvedProfile?.businessName ||
+                baseFallback.settings.businessName ||
+                fbUser.displayName ||
+                'My Business'
+            ).catch(() => {});
+
+            if (profile?.isOnlineWholesaler) {
+              await ensureWholesalerDocument(profile).catch(() => {});
+            }
+
+            const [pulled, wholesalers, onlineOrders, ownWholesaler, pendingApprovals, allUsers] =
+              await Promise.all([
+                pullWorkspaceFromFirestore(fbUser.uid, baseFallback),
+                fetchWholesalersDirectory().catch(() => [] as Wholesaler[]),
+                fetchOnlineOrdersForUser(fbUser.uid).catch(() => [] as OnlineOrder[]),
+                fetchMyWholesalerStatus(fbUser.uid).catch(() => null),
+                isAdminAccount
+                  ? fetchAllWholesalersForAdmin().catch(() => [] as Wholesaler[])
+                  : Promise.resolve([] as Wholesaler[]),
+                isAdminAccount
+                  ? fetchAllUsersForAdmin().catch(() => [] as AdminUserRecord[])
+                  : Promise.resolve([] as AdminUserRecord[]),
+              ]);
+
+            if (auth.currentUser?.uid !== fbUser.uid) return;
+
+            setMyWholesalerStatus(ownWholesaler);
+            setApprovalRequests(pendingApprovals);
+            setAdminUsers(allUsers);
+            setData((prev) => ({
+              ...overlayPendingMutations(pulled, outboxRef.current),
+              businessProfile: prev.businessProfile || resolvedProfile,
+              wholesalers,
+              onlineOrders:
+                prev.onlineOrders && prev.onlineOrders.length > 0 && onlineOrders.length === 0
+                  ? prev.onlineOrders
+                  : onlineOrders,
+            }));
+            setLastSyncedAt(new Date().toISOString());
+          } catch (bgErr) {
+            console.warn('Background cloud sync fallback:', bgErr);
+          }
+        })();
       } catch (err) {
         console.warn('Cloud bootstrap fell back to this user\'s local offline cache:', err);
         hydratedScopeRef.current = fbUser.uid;
-      } finally {
+        setProfileChecked(true);
         setAuthReady(true);
       }
     });
     return () => unsub();
   }, []);
+
+  // Real-time account suspension/reopen listener (instant enforcement with no page refresh)
+  useEffect(() => {
+    if (mode !== 'cloud' || !user?.uid) return;
+    const currentUid = user.uid;
+    if (isPlatformAdmin) {
+      setAccountSuspended(false);
+      return;
+    }
+    const unsub = subscribeToMemberStatus(currentUid, (isActive) => {
+      if (auth.currentUser?.uid !== currentUid) return;
+      setAccountSuspended(!isActive);
+    });
+    return () => unsub();
+  }, [mode, user?.uid, isPlatformAdmin]);
 
   const enqueueMutation = useCallback(
     (
@@ -722,6 +818,9 @@ export function LedgerProvider({ children }: { children: React.ReactNode }) {
     setLastSyncedAt(null);
     setMyWholesalerStatus(null);
     setApprovalRequests([]);
+    setAdminUsers([]);
+    setAccountSuspended(false);
+    setProfileChecked(true);
     seenLocalOrderIdsRef.current.clear();
     seenLocalOrderStatusesRef.current.clear();
     seenLocalDocIdsRef.current.clear();
@@ -974,6 +1073,20 @@ export function LedgerProvider({ children }: { children: React.ReactNode }) {
     }
   }, [isPlatformAdmin, mode, isOnline, pushToast]);
 
+  const refreshAdminUsers = useCallback(async () => {
+    if (!isPlatformAdmin || mode !== 'cloud' || !isOnline) return;
+    try {
+      const [users, items] = await Promise.all([
+        fetchAllUsersForAdmin(),
+        fetchAllWholesalersForAdmin().catch(() => [] as Wholesaler[]),
+      ]);
+      setAdminUsers(users);
+      setApprovalRequests(items);
+    } catch (err) {
+      pushToast('error', err instanceof Error ? err.message : 'Unable to load users list.');
+    }
+  }, [isPlatformAdmin, mode, isOnline, pushToast]);
+
   const reviewWholesalerRegistration = useCallback(
     async (wholesalerUid: string, status: WholesalerApprovalStatus): Promise<boolean> => {
       if (!isPlatformAdmin) {
@@ -992,6 +1105,18 @@ export function LedgerProvider({ children }: { children: React.ReactNode }) {
             item.ownerUid === wholesalerUid
               ? { ...item, approvalStatus: status, active: status === 'approved', updatedAt: now }
               : item
+          )
+        );
+        setAdminUsers((prev) =>
+          prev.map((u) =>
+            u.uid === wholesalerUid
+              ? {
+                  ...u,
+                  approvalStatus: status,
+                  wholesalerActive: status === 'approved',
+                  updatedAt: now,
+                }
+              : u
           )
         );
         if (wholesalerUid === actorUid) {
@@ -1020,6 +1145,43 @@ export function LedgerProvider({ children }: { children: React.ReactNode }) {
       }
     },
     [isPlatformAdmin, mode, isOnline, actorUid, pushToast]
+  );
+
+  const setUserAccountActive = useCallback(
+    async (targetUid: string, active: boolean): Promise<boolean> => {
+      if (!isPlatformAdmin) {
+        pushToast('error', 'Only the administrator can suspend or reopen accounts.');
+        return false;
+      }
+      if (mode !== 'cloud' || !isOnline) {
+        pushToast('warning', 'You must be online to change account status.');
+        return false;
+      }
+      try {
+        await setUserAccountActiveRemote(targetUid, active);
+        const now = new Date().toISOString();
+        setAdminUsers((prev) =>
+          prev.map((u) => (u.uid === targetUid ? { ...u, accountActive: active, updatedAt: now } : u))
+        );
+        pushToast(
+          'success',
+          active ? 'Account reopened successfully.' : 'Account suspended.'
+        );
+        return true;
+      } catch (err) {
+        pushToast('error', err instanceof Error ? err.message : 'Failed to update account status.');
+        return false;
+      }
+    },
+    [isPlatformAdmin, mode, isOnline, pushToast]
+  );
+
+  const loadUserProductsForAdmin = useCallback(
+    async (ownerUid: string): Promise<Product[]> => {
+      if (!isPlatformAdmin) return [];
+      return fetchUserProductsForAdmin(ownerUid);
+    },
+    [isPlatformAdmin]
   );
 
   const refreshWholesalers = useCallback(async () => {
@@ -1770,6 +1932,8 @@ export function LedgerProvider({ children }: { children: React.ReactNode }) {
   const value: LedgerContextValue = {
     mode,
     authReady,
+    profileChecked,
+    accountSuspended,
     user,
     actorUid,
     role,
@@ -1806,9 +1970,13 @@ export function LedgerProvider({ children }: { children: React.ReactNode }) {
     isPlatformAdmin,
     myWholesalerStatus,
     approvalRequests,
+    adminUsers,
     refreshWholesalers,
     refreshApprovalRequests,
+    refreshAdminUsers,
     reviewWholesalerRegistration,
+    setUserAccountActive,
+    loadUserProductsForAdmin,
     loadSellerCatalog,
     submitOnlineOrder,
     updateOnlineOrderStatus,

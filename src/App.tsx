@@ -17,23 +17,43 @@ import {
   Users,
   X,
 } from 'lucide-react';
-import { useEffect, useMemo, useState } from 'react';
-import { AccountingView } from './components/AccountingView';
-import { ApprovalsView } from './components/ApprovalsView';
+import { Suspense, lazy, useEffect, useMemo, useState } from 'react';
 import { AuthGate } from './components/AuthGate';
-import { ContactsView } from './components/ContactsView';
 import { DashboardView } from './components/DashboardView';
-import { DocumentsView } from './components/DocumentsView';
 import { ErrorBoundary } from './components/ErrorBoundary';
-import { InventoryView } from './components/InventoryView';
 import { NotificationBell } from './components/NotificationBell';
 import { OnboardingForm } from './components/OnboardingForm';
-import { OnlineOrderView } from './components/OnlineOrderView';
-import { ReportsView } from './components/ReportsView';
-import { SettingsView } from './components/SettingsView';
-import { SyncView } from './components/SyncView';
+import { SuspendedScreen } from './components/SuspendedScreen';
 import { LedgerProvider, useLedger } from './context/LedgerContext';
 import type { AppSection } from './types/accounting';
+
+const AccountingView = lazy(() =>
+  import('./components/AccountingView').then((m) => ({ default: m.AccountingView }))
+);
+const ApprovalsView = lazy(() =>
+  import('./components/ApprovalsView').then((m) => ({ default: m.ApprovalsView }))
+);
+const ContactsView = lazy(() =>
+  import('./components/ContactsView').then((m) => ({ default: m.ContactsView }))
+);
+const DocumentsView = lazy(() =>
+  import('./components/DocumentsView').then((m) => ({ default: m.DocumentsView }))
+);
+const InventoryView = lazy(() =>
+  import('./components/InventoryView').then((m) => ({ default: m.InventoryView }))
+);
+const OnlineOrderView = lazy(() =>
+  import('./components/OnlineOrderView').then((m) => ({ default: m.OnlineOrderView }))
+);
+const ReportsView = lazy(() =>
+  import('./components/ReportsView').then((m) => ({ default: m.ReportsView }))
+);
+const SettingsView = lazy(() =>
+  import('./components/SettingsView').then((m) => ({ default: m.SettingsView }))
+);
+const SyncView = lazy(() =>
+  import('./components/SyncView').then((m) => ({ default: m.SyncView }))
+);
 
 const NAV_ITEMS: Array<{ id: AppSection; label: string; icon: typeof LayoutDashboard }> = [
   { id: 'dashboard', label: 'Dashboard', icon: LayoutDashboard },
@@ -53,6 +73,8 @@ function WorkspaceShell() {
   const {
     mode,
     authReady,
+    profileChecked,
+    accountSuspended,
     user,
     actorUid,
     data,
@@ -63,7 +85,7 @@ function WorkspaceShell() {
     dismissToast,
     signOutWorkspace,
     isPlatformAdmin,
-    approvalRequests,
+    adminUsers,
   } = useLedger();
 
   const [section, setSection] = useState<AppSection>('dashboard');
@@ -90,13 +112,25 @@ function WorkspaceShell() {
   if (!authReady) {
     return (
       <div className="min-h-screen bg-slate-50 flex items-center justify-center text-sm text-slate-500">
-        Loading LedgerCore workspace…
+        Loading workspace…
       </div>
     );
   }
 
   if (mode === 'unselected') {
     return <AuthGate />;
+  }
+
+  if (mode === 'cloud' && accountSuspended && !isPlatformAdmin) {
+    return <SuspendedScreen />;
+  }
+
+  if (mode === 'cloud' && !profileChecked) {
+    return (
+      <div className="min-h-screen bg-slate-50 flex items-center justify-center text-sm text-slate-500">
+        Loading workspace…
+      </div>
+    );
   }
 
   if (!data.businessProfile) {
@@ -106,8 +140,8 @@ function WorkspaceShell() {
   const activeNav = visibleNavItems.find((n) => n.id === section) || visibleNavItems[0];
   const pendingCount = outbox.filter((m) => m.status === 'pending').length;
   const pendingApprovalsCount = isPlatformAdmin
-    ? approvalRequests.filter(
-        (w) => (w.approvalStatus || (w.active ? 'approved' : 'pending')) === 'pending'
+    ? adminUsers.filter(
+        (u) => u.isOnlineWholesaler && u.approvalStatus === 'pending'
       ).length
     : 0;
   const pendingIncomingOrdersCount = (data.onlineOrders || []).filter(
@@ -292,19 +326,25 @@ function WorkspaceShell() {
         </header>
 
         <main className="flex-1 p-3 sm:p-8 max-w-[1440px] w-full min-w-0 mx-auto">
-          {section === 'dashboard' && <DashboardView onNavigate={navigate} />}
-          {section === 'inventory' && <InventoryView />}
-          {section === 'online_orders' && <OnlineOrderView />}
-          {section === 'sales' && <DocumentsView mode="sales" />}
-          {section === 'purchases' && <DocumentsView mode="purchases" />}
-          {section === 'customers' && <ContactsView mode="customer" />}
-          {section === 'vendors' && <ContactsView mode="supplier" />}
-          {section === 'contacts' && <ContactsView mode="all" />}
-          {section === 'accounting' && <AccountingView />}
-          {section === 'reports' && <ReportsView />}
-          {section === 'sync' && <SyncView />}
-          {section === 'approvals' && isPlatformAdmin && <ApprovalsView />}
-          {section === 'settings' && <SettingsView />}
+          <Suspense
+            fallback={
+              <div className="py-12 text-center text-sm text-slate-400">Loading…</div>
+            }
+          >
+            {section === 'dashboard' && <DashboardView onNavigate={navigate} />}
+            {section === 'inventory' && <InventoryView />}
+            {section === 'online_orders' && <OnlineOrderView />}
+            {section === 'sales' && <DocumentsView mode="sales" />}
+            {section === 'purchases' && <DocumentsView mode="purchases" />}
+            {section === 'customers' && <ContactsView mode="customer" />}
+            {section === 'vendors' && <ContactsView mode="supplier" />}
+            {section === 'contacts' && <ContactsView mode="all" />}
+            {section === 'accounting' && <AccountingView />}
+            {section === 'reports' && <ReportsView />}
+            {section === 'sync' && <SyncView />}
+            {section === 'approvals' && isPlatformAdmin && <ApprovalsView />}
+            {section === 'settings' && <SettingsView />}
+          </Suspense>
         </main>
       </div>
 

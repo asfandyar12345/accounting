@@ -331,6 +331,20 @@ export interface Wholesaler {
   catalog?: WholesalerCatalogItem[];
 }
 
+export interface AdminUserRecord {
+  uid: string;
+  email: string;
+  displayName: string;
+  businessName: string;
+  phone: string;
+  address: string;
+  isOnlineWholesaler: boolean;
+  accountActive: boolean;
+  approvalStatus: WholesalerApprovalStatus | 'not_requested';
+  wholesalerActive: boolean;
+  updatedAt: string;
+}
+
 export type OnlineOrderStatus = 'pending' | 'confirmed' | 'dispatched' | 'delivered' | 'cancelled';
 
 export interface OnlineOrderItem {
